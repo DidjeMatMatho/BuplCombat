@@ -3,7 +3,19 @@
 Jeu de baston de slimes en LAN, de 2 à 12 joueurs (bots compris), inspiré de Bopl Battle.
 Un coup suffit pour mourir. Le dernier en vie gagne la manche. Après 45 s, l'eau monte.
 
-## Lancer
+- 29 pouvoirs, plus « Hasard » qui en tire un à chaque manche.
+- 10 arènes, chacune avec son décor.
+- 7 manches spéciales : sans gravité, turbo, géants, minus, chute de pierres, grande marée, panne de courant.
+- 12 chapeaux, émotes, bots à trois niveaux, musique et bruitages synthétisés par le jeu.
+
+## Télécharger
+
+Versions Windows et Linux (x86_64) : [dernière release](https://github.com/DidjeMatMatho/BuplCombat/releases/latest).
+
+- Windows : extraire le zip et lancer `BuplCombat.exe`.
+- Linux : `tar xzf BuplCombat-linux.tar.gz && ./BuplCombat.x86_64`
+
+## Lancer depuis les sources
 
 Il faut Godot 4.8 : `winget install GodotEngine.GodotEngine`, puis ouvrir `project.godot` et appuyer sur F5.
 
@@ -28,18 +40,39 @@ Tout le monde doit avoir la même version : augmenter `VERSION` dans `net/net.gd
 | Sauter (maintenir pour aller plus haut) | Espace | A |
 | Viser | Souris | Stick droit, sinon gauche |
 | Pouvoirs 1, 2, 3 | Clic gauche, clic droit, E | X, B, RB |
+| Émotes | 1, 2, 3, 4 | Croix |
+| Voir les scores | Tab | Select |
 | Menu | Échap | Start |
 
+Tout est modifiable dans Options > Commandes, sauf les sticks et la touche du menu.
 F11 : plein écran. M : couper le son pendant une manche.
 
 ## Code
 
-- `game/sim.gd` : toutes les règles et la physique. Les réglages sont les constantes en haut du fichier.
-- `game/abilities.gd`, `game/maps.gd` : pouvoirs et arènes.
-- `game/view.gd` : affichage. `game/snapshot.gd` : format envoyé aux clients.
+- `game/world.gd` : physique, déplacements, manches spéciales. `game/sim.gd` : les pouvoirs. Les réglages sont les constantes en haut des fichiers.
+- `game/abilities.gd`, `game/maps.gd` : liste des pouvoirs et des arènes. `game/bot.gd` : les bots.
+- `game/view.gd` : affichage des joueurs et objets. À côté : `platform_view`, `background`, `water`, `fx`, `post`, `hud`.
+- `game/sfx.gd`, `game/music.gd` : sons et musiques, calculés au démarrage.
+- `game/snapshot.gd` : format envoyé aux clients.
+- `ui/ink.gd` : le trait commun (contours, visages, bâtons de comptage). Les palettes sont dans `game/maps.gd`.
+- `ui/` : menus. `ui/settings.gd` : réglages enregistrés sur l'ordinateur.
 - `net/` : connexion et déroulement du match, calculé uniquement chez l'hôte.
+
+Police : Londrina Solid, de Marcelo Magalhães (licence OFL, dans `ui/fonts/OFL.txt`).
 
 ## Tests
 
     godot --headless --path . --script res://tests/test_sim.gd
+    godot --headless --path . --script res://tests/test_ui.gd
     powershell -File tests\run_lan_test.ps1 -Godot C:\chemin\godot_console.exe
+
+Pour aller plus vite, `test_sim.gd` se découpe : ajouter `-- --part=base`, `powers` ou `bots`.
+Ne pas lancer le test LAN et le test d'interface en même temps : ils utilisent le même port.
+
+## Publier une version
+
+    git tag v1.0.0
+    git push origin v1.0.0
+
+GitHub Actions lance les tests, construit les versions Windows et Linux, puis crée la release.
+Si un test échoue, rien n'est publié. Pour essayer sans publier : onglet Actions > Release > Run workflow.

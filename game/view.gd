@@ -2,34 +2,61 @@ extends Node2D
 ## Affiche les instantanés reçus de l'hôte. Ne contient aucune règle du jeu.
 
 const Abilities = preload("res://game/abilities.gd")
+const Background = preload("res://game/background.gd")
+const Fx = preload("res://game/fx.gd")
+const Hats = preload("res://ui/hats.gd")
+const Hud = preload("res://game/hud.gd")
 const Icons = preload("res://ui/icons.gd")
+const Ink = preload("res://ui/ink.gd")
 const Maps = preload("res://game/maps.gd")
+const PlatformView = preload("res://game/platform_view.gd")
+const Post = preload("res://game/post.gd")
 const Sfx = preload("res://game/sfx.gd")
 const Sim = preload("res://game/sim.gd")
 const Snapshot = preload("res://game/snapshot.gd")
+const Water = preload("res://game/water.gd")
 
 const SIZE := Sim.WORLD
-const SLOT_KEYS: Array[String] = ["Clic G", "Clic D", "E"]
-const SLOT_PADS: Array[String] = ["X", "B", "RB"]
+const EMOTES: Array[String] = ["hé hé", "oups", "viens voir", "bien joué"]
 
 var using_pad := false
 var aim := 0.0
+var sfx: Sfx
+var hud: Hud
 
 var _state := {}
 var _shown := {}                ## Positions lissées : clé -> Vector2
-var _speed := {}                ## Vitesses affichées des joueurs, pour l'étirement.
-var _particles: Array[Dictionary] = []
-var _rings: Array[Dictionary] = []
+var _anim := {}                 ## Animation de chaque slime : id -> dictionnaire
+var _grounds := {}              ## Nœud de chaque plateforme : id -> PlatformView
+var _bubbles := {}              ## Émotes en cours : id -> [texte, temps restant]
 var _shake := 0.0
 var _clock := 0.0
-var _sfx: Sfx
+var _zoom := 0.0                ## Gros plan sur la dernière mort.
+var _focus := SIZE / 2
+var _flash := 0.0
+var _bg: Background
+var _fx: Fx
+var _water: Water
+var _post: Post
 var _font: Font
 
 
 func _ready() -> void:
 	_font = ThemeDB.fallback_font
-	_sfx = Sfx.new()
-	add_child(_sfx)
+	sfx = Sfx.new()
+	add_child(sfx)
+	_bg = Background.new()
+	_bg.show_behind_parent = true
+	add_child(_bg)
+	_fx = Fx.new()
+	add_child(_fx)
+	_water = Water.new()
+	add_child(_water)
+	_post = Post.new()
+	add_child(_post)
+	hud = Hud.new()
+	add_child(hud)
+	hud.view = self
 	Net.snapshot_received.connect(_on_snapshot)
 	Net.events_received.connect(_on_events)
 
@@ -37,351 +64,778 @@ func _ready() -> void:
 func reset() -> void:
 	_state = {}
 	_shown.clear()
-	_speed.clear()
-	_particles.clear()
-	_rings.clear()
+	_anim.clear()
+	for id: int in _grounds:
+		_grounds[id].queue_free()
+	_grounds.clear()
+	_bubbles.clear()
+	_fx.clear()
+	hud.reset()
 	_shake = 0.0
+	_zoom = 0.0
+	_flash = 0.0
+	scale = Vector2.ONE
+	position = Vector2.ZERO
+	for loop: String in ["beam", "engine", "drill", "charge"]:
+		sfx.set_loop(loop, 0.0)
+
+
+func state() -> Dictionary:
+	return _state
 
 
 func my_position() -> Vector2:
 	return _shown.get("p%d" % Net.my_id(), SIZE / 2)
 
 
+func color_of(id: int) -> Color:
+	return Net.COLORS[Net.players[id]["color"]] if Net.players.has(id) else Color.GRAY
+
+
+func name_of(id: int) -> String:
+	return Net.players[id]["name"] if Net.players.has(id) else "?"
+
+
 func _on_snapshot(bytes: PackedByteArray) -> void:
 	_state = Snapshot.decode(bytes)
+	_bg.set_theme_name(Maps.LIST[_state["map"]]["theme"])
 
+
+# --- Animation ---------------------------------------------------------------
 
 func _process(delta: float) -> void:
 	_clock += delta
 	if not _state.is_empty():
-		var weight := 1.0 - exp(-45.0 * delta)
-		var keep := {}
-		for group: Array in [["p", "players"], ["l", "platforms"], ["e", "entities"]]:
-			for o: Dictionary in _state[group[1]]:
-				var key: String = group[0] + str(o["id"])
-				var old: Vector2 = _shown.get(key, o["pos"])
-				# Au-delà, c'est une téléportation : pas de glissade.
-				var now: Vector2 = o["pos"] if old.distance_to(o["pos"]) > 180.0 else old.lerp(o["pos"], weight)
-				keep[key] = now
-				if group[0] == "p" and delta > 0.0:
-					var v: Vector2 = _speed.get(o["id"], Vector2.ZERO)
-					_speed[o["id"]] = v.lerp((now - old) / delta, 0.25)
-		_shown = keep
-	for p in _particles:
-		p["life"] -= delta
-		p["vel"] += Vector2(0, p["gravity"]) * delta
-		p["pos"] += p["vel"] * delta
-	_particles = _particles.filter(func(p: Dictionary) -> bool: return p["life"] > 0.0)
-	for r in _rings:
-		r["life"] -= delta
-	_rings = _rings.filter(func(r: Dictionary) -> bool: return r["life"] > 0.0)
+		_smooth(delta)
+		_animate(delta)
+		_place_platforms(delta)
+	for id: int in _bubbles.keys():
+		_bubbles[id][1] -= delta
+		if _bubbles[id][1] <= 0.0:
+			_bubbles.erase(id)
 	_shake = move_toward(_shake, 0.0, delta * 45.0)
-	position = Vector2(randf_range(-1, 1), randf_range(-1, 1)) * _shake
+	_flash = move_toward(_flash, 0.0, delta * 3.0)
+	_zoom = move_toward(_zoom, 0.0, delta * 0.55)
+	var grow := 1.0 + 0.22 * smoothstep(0.0, 0.8, _zoom)
+	scale = Vector2.ONE * grow
+	var jolt := Vector2(randf_range(-1, 1), randf_range(-1, 1)) * _shake * float(Settings.get_value("shake"))
+	position = (SIZE / 2 - _focus) * (grow - 1.0) + (SIZE / 2) * (1.0 - grow) + jolt
+	_bg.offset = my_position() - SIZE / 2
+	_fx.time_scale = 0.35 if _zoom > 0.5 else 1.0
+	_update_post(delta)
+	_water.update(_state.get("water", Sim.WATER_START), _bg.palette())
 	queue_redraw()
 
 
-# --- Effets ------------------------------------------------------------------
+func _smooth(delta: float) -> void:
+	var weight := 1.0 - exp(-45.0 * delta)
+	var keep := {}
+	for group: Array in [["p", "players"], ["l", "platforms"], ["e", "entities"]]:
+		for o: Dictionary in _state[group[1]]:
+			var key: String = group[0] + str(o["id"])
+			var old: Vector2 = _shown.get(key, o["pos"])
+			# Au-delà, c'est une téléportation : pas de glissade.
+			var now: Vector2 = o["pos"] if old.distance_to(o["pos"]) > 180.0 else old.lerp(o["pos"], weight)
+			keep[key] = now
+			if group[0] == "p" and delta > 0.0:
+				var a := _anim_of(o["id"])
+				a["vel"] = (a["vel"] as Vector2).lerp((now - old) / delta, 0.25)
+	_shown = keep
+
+
+func _place_platforms(delta: float) -> void:
+	var seen := {}
+	for pl: Dictionary in _state["platforms"]:
+		var id: int = pl["id"]
+		seen[id] = true
+		if not _grounds.has(id):
+			_grounds[id] = PlatformView.new()
+			_grounds[id].setup(id, pl, _bg.palette())
+			add_child(_grounds[id])
+		_grounds[id].update(pl, _shown["l%d" % id], delta)
+	for id: int in _grounds.keys():
+		if not seen.has(id):
+			_grounds[id].queue_free()
+			_grounds.erase(id)
+
+
+func _anim_of(id: int) -> Dictionary:
+	if not _anim.has(id):
+		_anim[id] = {"vel": Vector2.ZERO, "squash": 0.0, "speed": 0.0, "ground": true, "blink": randf_range(1, 4), "spin": 0.0, "trail": [], "step": 0.0}
+	return _anim[id]
+
+
+func _animate(delta: float) -> void:
+	var beams := 0.0
+	var drills := 0.0
+	var charge := 0.0
+	for p: Dictionary in _state["players"]:
+		var a := _anim_of(p["id"])
+		var grounded: bool = p["flags"] & Snapshot.GROUNDED != 0
+		if grounded != a["ground"]:
+			# Rebond élastique à l'atterrissage, étirement au saut.
+			a["speed"] += -7.0 if grounded else 6.0
+			a["ground"] = grounded
+		a["speed"] += (-a["squash"] * 320.0 - a["speed"] * 14.0) * delta
+		a["squash"] = clampf(a["squash"] + a["speed"] * delta, -0.4, 0.4)
+		a["blink"] -= delta
+		if a["blink"] < -0.12:
+			a["blink"] = randf_range(1.5, 5.0)
+		if not p["flags"] & Snapshot.ALIVE or p["flags"] & Snapshot.GONE:
+			a["trail"] = []
+			continue
+		var c: Vector2 = _shown["p%d" % p["id"]]
+		var act: int = p["act"]
+		var phase: bool = p["flags"] & Snapshot.PHASE != 0
+		a["spin"] += (a["vel"] as Vector2).x * delta / maxf(10.0, Sim.PLAYER_RADIUS * p["scale"])
+		var fast: bool = act == Abilities.DASH or (phase and act in [Abilities.ROLL, Abilities.METEOR])
+		var trail: Array = a["trail"]
+		if fast:
+			trail.append(c)
+		if trail.size() > 9 or (not fast and not trail.is_empty()):
+			trail.pop_front()
+		var color := color_of(p["owner"])
+		if grounded and p["flags"] & Snapshot.WALKING and act != Abilities.ROLL and not p["flags"] & Snapshot.INVISIBLE:
+			a["step"] -= delta
+			if a["step"] <= 0.0:
+				a["step"] = 0.16
+				var up := Vector2.from_angle(p["normal"])
+				_fx.burst(c - up * Sim.PLAYER_RADIUS * p["scale"], 2, Color(color, 0.7), 70.0, 4.5, {"bias": up * 50.0, "life": 0.35})
+		if act == Abilities.METEOR and phase:
+			_fx.burst(c, 3, Color("ff9f1c"), 160.0, 11.0, {"color2": Color("ff4d2e"), "gravity": -200.0, "life": 0.35})
+		elif act == Abilities.DRILL:
+			drills = 1.0
+			if phase:
+				_fx.burst(c, 2, _bg.palette()["earth"], 320.0, 8.0, {"shape": 2, "life": 0.4})
+		elif act == Abilities.BEAM and phase:
+			beams = 1.0
+			_fx.burst(p["point"], 2, Color("ff8fa3"), 420.0, 5.0, {"shape": 1, "life": 0.25})
+		elif act == Abilities.TIME_STOP:
+			charge = maxf(charge, p["charge"])
+		elif act == Abilities.PUSH:
+			_fx.burst(c - Vector2.from_angle(p["normal"]) * 30.0, 1, Icons.TINTS[Abilities.PUSH], 130.0, 5.0, {"gravity": -160.0})
+	var engines := 0.0
+	for e: Dictionary in _state["entities"]:
+		if e["gone"]:
+			continue
+		var c: Vector2 = _shown["e%d" % e["id"]]
+		match int(e["kind"]):
+			Sim.Kind.ENGINE:
+				if e["age"] < Sim.ENGINE_TIME - 0.3:
+					engines = 1.0
+					_fx.burst(c - Vector2.from_angle(e["angle"]) * 26.0, 2, Color("ffd166"), 340.0, 9.0,
+							{"angle": e["angle"] + PI, "spread": 0.5, "color2": Color("ff5a1f"), "gravity": 0.0, "life": 0.3})
+			Sim.Kind.MISSILE:
+				_fx.burst(c - Vector2.from_angle(e["angle"]) * 18.0, 1, Color(0.85, 0.85, 0.9, 0.5), 40.0, 8.0, {"shape": 3, "gravity": -20.0, "life": 0.6})
+			Sim.Kind.CLOUD:
+				if e["phase"] == 1:
+					_fx.burst(c, 2, Color("ffb347"), 200.0, 6.0, {"shape": 1, "life": 0.2, "area": 30.0})
+	sfx.set_loop("beam", beams)
+	sfx.set_loop("engine", engines)
+	sfx.set_loop("drill", drills)
+	sfx.set_loop("charge", charge, 0.6 + charge)
+
+
+func _update_post(delta: float) -> void:
+	var lights: Array[Vector2] = []
+	var night := false
+	var frozen := false
+	if not _state.is_empty() and Net.phase == Net.Phase.PLAYING:
+		night = _state["mod"] == Sim.Mod.NIGHT
+		frozen = _state["freeze"] > 0.0
+		if night:
+			for p: Dictionary in _state["players"]:
+				if p["flags"] & Snapshot.ALIVE and (p["id"] == Net.my_id() or not p["flags"] & Snapshot.INVISIBLE):
+					lights.append(_shown["p%d" % p["id"]] * scale + position)
+	_post.update(delta, frozen, night, lights, _flash)
+
+
+# --- Événements --------------------------------------------------------------
 
 func _on_events(events: Array) -> void:
 	for e: Array in events:
-		var pos: Vector2 = e[1]
-		_sfx.play(e[0])
-		match e[0]:
-			"explosion":
-				_ring(pos, e[2], Color("ffb347"), 0.4)
-				_burst(pos, 30, Color("ff9f1c"), 620.0, 9.0)
-				_burst(pos, 14, Color("5a5a66"), 300.0, 14.0)
-				_shake = maxf(_shake, 16.0)
-			"death":
-				_burst(pos, 34, _color(e[2]), 560.0, 10.0)
-				_ring(pos, 90.0, _color(e[2]), 0.35)
-				_shake = maxf(_shake, 9.0)
-			"revive":
-				_ring(pos, 110.0, Color("ffe066"), 0.6)
-				_burst(pos, 20, Color("ffe066"), 300.0, 6.0)
-			"gust":
-				for i in 3:
-					_ring(pos, Sim.GUST_RANGE * (1.0 - i * 0.22), Color("d8f8ff"), 0.45)
-			"blink":
-				_burst(pos, 14, Color("00d5ff"), 260.0, 6.0)
-			"dash":
-				_burst(pos, 10, _color(e[2]), 220.0, 7.0)
-			"splash":
-				_burst(pos, 24, Color("a9e4ff"), 520.0, 8.0, Vector2.UP * 260.0)
-			"thud":
-				_burst(pos, 12, Color("8d8d99"), 260.0, 6.0)
-				_shake = maxf(_shake, 7.0)
-			"resize":
-				_ring(pos, 70.0, Icons.TINTS[Abilities.GROW if e[2] == Sim.Kind.GROW else Abilities.SHRINK], 0.35)
-			"hit", "place":
-				_burst(pos, 8, Color("e8c39e"), 180.0, 4.0)
+		_on_event(e[0], e[1], e[2])
 
 
-func _burst(pos: Vector2, count: int, color: Color, speed: float, size: float, bias := Vector2.ZERO) -> void:
-	for i in count:
-		var life := randf_range(0.3, 0.8)
-		_particles.append({
-			"pos": pos, "vel": Vector2.from_angle(randf() * TAU) * randf_range(0.2, 1.0) * speed + bias,
-			"life": life, "max": life, "color": color, "size": size * randf_range(0.5, 1.2), "gravity": 700.0,
-		})
+func _on_event(what: String, pos: Vector2, value: Variant) -> void:
+	if what not in ["kill", "emote", "ray", "shoot"]:
+		sfx.play(what, pos)
+	match what:
+		"explosion":
+			_fx.boom(pos, value)
+			_fx.burst(pos, 12, Ink.INK, value * 7.0, 7.0, {"shape": 1, "life": 0.4})
+			_add_shake(value * 0.13)
+			_flash = maxf(_flash, 0.12)
+		"death":
+			var color := color_of(value)
+			_fx.burst(pos, 16, color, 560.0, 17.0, {"life": 0.9})
+			_fx.burst(pos, 7, Ink.INK, 700.0, 7.0, {"shape": 1, "life": 0.35})
+			_add_shake(11.0)
+			if value == Net.my_id():
+				Settings.rumble(0.6, 1.0, 0.45)
+				_flash = maxf(_flash, 0.4)
+			_maybe_final_shot(pos)
+		"kill":
+			hud.add_kill(value[0], value[1], value[2])
+			if value[1] == Net.my_id() and value[0] != Net.my_id():
+				sfx.play("score", pos)
+				Settings.rumble(0.3, 0.5, 0.18)
+		"revive":
+			_fx.ring(pos, 90.0, Ink.PAPER, 0.6)
+			_fx.burst(pos, 10, Ink.PAPER, 320.0, 7.0, {"gravity": -300.0, "life": 1.0})
+		"gust":
+			for i in 2:
+				_fx.ring(pos, value * (1.0 - i * 0.3), Ink.PAPER, 0.4)
+			_fx.burst(pos, 22, Ink.PAPER, 900.0, 4.0, {"shape": 1, "gravity": 0.0, "life": 0.4, "drag": 3.0})
+		"shock":
+			_fx.ring(pos, value, Ink.PAPER, 0.4, 14.0)
+			_fx.burst(pos, 26, _bg.palette()["earth"], 620.0, 11.0, {"shape": 2, "bias": Vector2(0, -260)})
+			_add_shake(20.0)
+		"ray":
+			_fx.bolt(value[1], Icons.TINTS[value[0]], 0.3, 9.0)
+			_fx.burst(value[1][-1], 12, Icons.TINTS[value[0]], 300.0, 6.0, {"gravity": 0.0})
+			sfx.play("ray", pos)
+		"shoot":
+			sfx.play("shoot_heavy" if value in [Sim.Kind.BOULDER, Sim.Kind.HOLE] else "launch" if value == Sim.Kind.MISSILE else "shoot", pos)
+			_fx.burst(pos, 6, Ink.PAPER, 160.0, 5.0, {"gravity": 0.0, "life": 0.25})
+		"blink":
+			_fx.ring(pos, 60.0, Icons.MOVE, 0.35)
+			_fx.burst(pos, 18, Icons.MOVE, 260.0, 6.0, {"gravity": 0.0})
+		"vanish":
+			_fx.ring(pos, 80.0, Icons.TINTS[Abilities.BLINK_GUN], 0.4, 7.0, value == 1)
+			_fx.burst(pos, 16, Icons.TINTS[Abilities.BLINK_GUN], 240.0, 6.0, {"gravity": 0.0, "area": 40.0})
+		"copy":
+			_fx.ring(pos, 90.0, Icons.TINTS[Abilities.DUPLICATOR], 0.4)
+		"dash":
+			_fx.burst(pos, 14, color_of(value), 260.0, 8.0, {"life": 0.4})
+		"rise":
+			_fx.burst(pos, 14, Ink.PAPER, 300.0, 8.0, {"bias": Vector2(0, 200)})
+		"dive":
+			_fx.burst(pos, 8, Ink.INK, 400.0, 6.0, {"shape": 1, "life": 0.3})
+		"splash":
+			var liquid: Color = _bg.palette()["water"]
+			_fx.burst(pos, 18, liquid.lightened(0.18), 560.0, 14.0, {"bias": Vector2(0, -330), "life": 0.8})
+		"land":
+			_fx.burst(pos, 8, _bg.palette()["grass"], 190.0, 5.0, {"life": 0.4})
+		"thud":
+			_fx.burst(pos, 14, _bg.palette()["earth"], 280.0, 7.0, {"shape": 2})
+			_add_shake(7.0)
+		"spike":
+			_fx.burst(pos, 16, Ink.PAPER, 420.0, 7.0, {"shape": 2, "life": 0.5})
+			_add_shake(5.0)
+		"resize":
+			_fx.ring(pos, 80.0, Icons.TINTS[value], 0.4, 7.0, value == Abilities.SHRINK)
+		"smoke":
+			_fx.burst(pos, 14, Color("d9ccb0"), 260.0, 26.0, {"shape": 3, "gravity": 0.0})
+		"hit", "stick", "bounce":
+			_fx.burst(pos, 7, _bg.palette()["earth"].lightened(0.25), 190.0, 4.5, {"shape": 2, "life": 0.4})
+		"crumble":
+			_fx.burst(pos, 14, _bg.palette()["earth"], 240.0, 9.0, {"shape": 2})
+		"place", "grab":
+			_fx.burst(pos, 10, _bg.palette()["grass"], 190.0, 5.0)
+		"alert":
+			_fx.text(pos + Vector2(0, -20), "!", Icons.HIT, 60, 0.5)
+		"merge":
+			_fx.ring(pos, 150.0, Icons.TINTS[Abilities.BLACK_HOLE], 0.6, 12.0, true)
+			_add_shake(8.0)
+		"pop":
+			_fx.burst(pos, 20, color_of(value), 360.0, 8.0)
+			_fx.text(pos, "raté", Ink.PAPER, 34)
+		"fizzle":
+			_fx.burst(pos, 14, Ink.INK, 160.0, 7.0, {"shape": 3, "gravity": -40.0})
+		"freeze":
+			_fx.ring(pos, 1500.0, Ink.PAPER, 0.7, 30.0)
+			hud.announce("%s arrête le temps" % name_of(value))
+		"unfreeze":
+			hud.announce("Ça repart")
+		"flood":
+			hud.announce("L'eau monte" if _bg.palette()["air"] != "braises" else "La lave monte")
+		"emote":
+			_bubbles[value[0]] = [EMOTES[value[1]], 1.8]
+			sfx.play("emote_%d" % value[1], pos)
 
 
-func _ring(pos: Vector2, radius: float, color: Color, life: float) -> void:
-	_rings.append({"pos": pos, "radius": radius, "color": color, "life": life, "max": life})
+func _add_shake(amount: float) -> void:
+	_shake = minf(30.0, maxf(_shake, amount))
 
 
-func _color(id: int) -> Color:
-	return Net.COLORS[Net.players[id]["color"]] if Net.players.has(id) else Color.GRAY
+## Gros plan et ralenti quand la manche vient de se jouer.
+func _maybe_final_shot(pos: Vector2) -> void:
+	if _state.is_empty() or _zoom > 0.0:
+		return
+	var alive := 0
+	var total := 0
+	for p: Dictionary in _state["players"]:
+		if p["id"] == p["owner"]:
+			total += 1
+			alive += 1 if p["flags"] & Snapshot.ALIVE else 0
+	if total > 1 and alive <= 1:
+		_zoom = 1.0
+		_focus = pos.clamp(Vector2(300, 200), SIZE - Vector2(300, 200))
+		sfx.play("final", pos)
 
 
 # --- Dessin ------------------------------------------------------------------
 
 func _draw() -> void:
-	_draw_sky()
 	if _state.is_empty():
-		_draw_water(Sim.WATER_START)
 		return
-	for pl: Dictionary in _state["platforms"]:
-		_draw_platform(pl)
 	for e: Dictionary in _state["entities"]:
-		_draw_entity(e)
+		if e["kind"] != Sim.Kind.CLOUD:
+			_draw_entity(e)
 	for p: Dictionary in _state["players"]:
-		if p["flags"] & Snapshot.ALIVE:
+		if p["flags"] & Snapshot.ALIVE and not p["flags"] & Snapshot.GONE and p["owner"] != Net.my_id():
 			_draw_player(p)
-	for r in _rings:
-		var t: float = 1.0 - r["life"] / r["max"]
-		var radius: float = r["radius"] * (1.0 - pow(1.0 - t, 3.0))
-		draw_circle(r["pos"], radius, Color(r["color"], 0.28 * (1.0 - t)))
-		draw_arc(r["pos"], maxf(radius, 1.0), 0, TAU, 48, Color(r["color"], 1.0 - t), 7.0 * (1.0 - t) + 1.0, true)
-	for p in _particles:
-		draw_circle(p["pos"], maxf(0.5, p["size"] * p["life"] / p["max"]), p["color"])
-	_draw_water(_state["water"])
-	if Net.phase == Net.Phase.PLAYING:
-		_draw_hud()
+	# La fumée passe devant les joueurs : c'est tout son intérêt.
+	# L'encre de tous les nuages d'abord : ils se fondent en une seule masse.
+	for ink: bool in [true, false]:
+		for e: Dictionary in _state["entities"]:
+			if e["kind"] == Sim.Kind.CLOUD:
+				_draw_cloud(e, ink)
+	# Soi-même par-dessus, pour ne pas se perdre.
+	for p: Dictionary in _state["players"]:
+		if p["flags"] & Snapshot.ALIVE and not p["flags"] & Snapshot.GONE and p["owner"] == Net.my_id():
+			_draw_player(p)
+	for id: int in _bubbles:
+		if _shown.has("p%d" % id):
+			_draw_bubble(_shown["p%d" % id], _bubbles[id][0], _bubbles[id][1])
 
 
-func _draw_sky() -> void:
-	var base: Color = Maps.LIST[_state.get("map", 0)]["sky"]
-	var top := base.darkened(0.35)
-	var low := base.lightened(0.35)
-	# Débordement de 40 px pour que la secousse ne montre pas les bords.
-	draw_polygon([Vector2(-40, -40), Vector2(SIZE.x + 40, -40), SIZE + Vector2(40, 40), Vector2(-40, SIZE.y + 40)],
-			[top, top, low, low])
-	for i in 6:
-		var x := fposmod(i * 370.0 + _clock * (6.0 + i * 2.0), SIZE.x + 500.0) - 250.0
-		var y := 110.0 + (i * 137) % 420
-		for j in 4:
-			draw_circle(Vector2(x + j * 46.0, y + sin(j * 2.1 + i) * 14.0), 38.0 + (j % 2) * 16.0, Color(1, 1, 1, 0.13))
-
-
-func _draw_water(level: float) -> void:
-	for layer in 2:
-		var pts := PackedVector2Array()
-		for i in 49:
-			var x := i * 42.0 - 45.0
-			pts.append(Vector2(x, level + layer * 14.0 + sin(x * 0.012 + _clock * (1.8 + layer)) * 7.0))
-		pts.append(Vector2(SIZE.x + 60, maxf(SIZE.y, level) + 60))
-		pts.append(Vector2(-60, maxf(SIZE.y, level) + 60))
-		draw_colored_polygon(pts, Color("2a6fbb", 0.5 if layer == 0 else 0.75))
-
-
-func _capsule(center: Vector2, angle: float, half: float, radius: float) -> PackedVector2Array:
-	var pts := PackedVector2Array()
-	var dir := Vector2.from_angle(angle)
-	for side: float in [1.0, -1.0]:
-		for i in 15:
-			var a := angle - PI / 2 + PI * i / 14.0 + (0.0 if side > 0 else PI)
-			pts.append(center + dir * half * side + Vector2.from_angle(a) * radius)
-	return pts
-
-
-func _draw_platform(pl: Dictionary) -> void:
-	var c: Vector2 = _shown.get("l%d" % pl["id"], pl["pos"])
-	var alpha := 1.0
-	var grass := Color("6cc24a")
-	var earth := Color("8a5a3c")
-	if pl["life"] < 255:
-		grass = Color("63e6be")
-		earth = Color("2f9e85")
-		if pl["life"] < 40:
-			alpha = 0.55 + 0.4 * sin(_clock * 18.0)
-	draw_colored_polygon(_capsule(c, pl["angle"], pl["half"], pl["radius"]), Color(grass, alpha))
-	draw_colored_polygon(_capsule(c, pl["angle"], pl["half"], maxf(3.0, pl["radius"] - 9.0)), Color(earth, alpha))
-	draw_colored_polygon(_capsule(c, pl["angle"], pl["half"] * 0.92, maxf(1.5, pl["radius"] * 0.45)),
-			Color(earth.lightened(0.12), alpha))
-
+# --- Slimes ------------------------------------------------------------------
 
 func _draw_player(p: Dictionary) -> void:
 	var id: int = p["id"]
+	var owner: int = p["owner"]
 	var mine := id == Net.my_id()
 	var flags: int = p["flags"]
 	var alpha := 1.0
 	if flags & Snapshot.INVISIBLE:
 		if not mine:
 			return
-		alpha = 0.35
+		alpha = 0.3
+	if id != owner:
+		alpha *= 0.88
 	var c: Vector2 = _shown.get("p%d" % id, p["pos"])
 	var r: float = Sim.PLAYER_RADIUS * p["scale"]
-	var color := _color(id)
+	var color := color_of(owner)
+	var act: int = p["act"]
+	var phase: bool = flags & Snapshot.PHASE != 0
 	var look := Vector2.from_angle(aim if mine else p["aim"])
+	var a := _anim_of(id)
 
-	if flags & Snapshot.ROCK:
-		var pts := PackedVector2Array()
-		for i in 9:
-			pts.append(c + Vector2.from_angle(i * TAU / 9.0 + c.x * 0.03) * r * (1.12 if i % 2 else 0.95))
-		draw_colored_polygon(pts, Color("7d7d8a"))
-		draw_circle(c, r * 0.55, color.darkened(0.2), true, -1.0, true)
-	else:
-		_draw_slime(p, c, r, color, look, alpha)
-	if flags & Snapshot.DASH:
-		var back: Vector2 = -(_speed.get(id, Vector2.ZERO) as Vector2).normalized()
-		for i in 4:
-			draw_circle(c + back * r * (i + 1) * 0.8, r * (0.8 - i * 0.15), Color(color, 0.35 - i * 0.07))
+	if flags & Snapshot.ROPED:
+		_draw_rope(c, p["point"])
+	var trail: Array = a["trail"]
+	for i in trail.size():
+		var t := float(i + 1) / trail.size()
+		if i % 2 == 0:
+			draw_circle(trail[i], r * (0.2 + 0.6 * t), Color(color, alpha))
+	if act >= 0:
+		_draw_act_under(p, c, r, look, mine)
+	match act:
+		Abilities.ROCK: _draw_rock(c, r, color, a["spin"])
+		Abilities.PLATFORM: _draw_built(p, c, color, look)
+		Abilities.DRILL: _draw_drill(c, r, color, Vector2.from_angle(p["normal"]))
+		_: _draw_slime(p, c, r, color, look, alpha, a, owner)
 	if flags & Snapshot.SHIELD:
-		draw_arc(c, r + 9.0, 0, TAU, 32, Color(1, 1, 1, 0.5 + 0.3 * sin(_clock * 12.0)), 3.0, true)
-
-	var who: String = Net.players[id]["name"] if Net.players.has(id) else ""
-	_text(who, c + Vector2(0, -r - 16.0), 20, Color(color.lightened(0.55), alpha))
+		var around := Ink.blot(c, r + 11.0, int(_clock * 6.0), 20)
+		for i in range(0, 20, 2):
+			draw_line(around[i], around[i + 1], Ink.PAPER, 4.5, true)
+	if act >= 0:
+		_draw_act_over(p, c, r, look, phase)
+	if Settings.get_value("names") and not mine:
+		var top := c + Vector2(0, -r - (34.0 if Net.players.has(owner) and Net.players[owner]["hat"] > 0 else 18.0) * maxf(1.0, p["scale"]))
+		_text(name_of(owner), top, 24, Color(Ink.PAPER, alpha))
+		if _is_leader(owner):
+			_draw_crown(top + Vector2(0, -26), alpha)
 	if mine:
-		for i in 6:
-			draw_circle(c + look * (r + 22.0 + i * 15.0), 3.6 - i * 0.4, Color(1, 1, 1, 0.75 - i * 0.1))
+		if _state["time"] < Sim.START_DELAY + 1.2:
+			var y := -r - 74.0 + sin(_clock * 7.0) * 8.0
+			Ink.shape(self, PackedVector2Array([c + Vector2(-8, y - 44), c + Vector2(9, y - 42), c + Vector2(7, y - 20), c + Vector2(20, y - 21), c + Vector2(1, y), c + Vector2(-20, y - 18), c + Vector2(-7, y - 20)]), Ink.PAPER, 3.5)
+		if Settings.get_value("aim_line"):
+			for i in 3:
+				var at := c + look * (r + 24.0 + i * 26.0)
+				draw_line(at, at + look * 13.0, Ink.INK, 7.0, true)
+				draw_line(at + look, at + look * 12.0, Ink.PAPER, 3.5, true)
 
 
-func _draw_slime(p: Dictionary, c: Vector2, r: float, color: Color, look: Vector2, alpha: float) -> void:
+func _is_leader(id: int) -> bool:
+	if not Net.players.has(id) or Net.players[id]["score"] == 0:
+		return false
+	for other: int in Net.players:
+		if other != id and Net.players[other]["score"] >= Net.players[id]["score"]:
+			return false
+	return true
+
+
+func _draw_crown(at: Vector2, alpha: float) -> void:
+	var pts := PackedVector2Array([at + Vector2(-14, 4), at + Vector2(-16, -11), at + Vector2(-7, -4), at + Vector2(0, -15),
+			at + Vector2(7, -4), at + Vector2(16, -11), at + Vector2(14, 4)])
+	Ink.shape(self, pts, Color(Color("ecb935"), alpha), 2.5)
+
+
+func _draw_slime(p: Dictionary, c: Vector2, r: float, color: Color, look: Vector2, alpha: float, a: Dictionary, owner: int) -> void:
 	var up := Vector2.from_angle(p["normal"])
-	var right := Vector2(-up.y, up.x)
 	var grounded: bool = p["flags"] & Snapshot.GROUNDED != 0
-	var wide := 1.08
-	var tall := 1.0
-	if grounded:
-		var rate := 16.0 if p["flags"] & Snapshot.WALKING else 4.0
-		wide += sin(_clock * rate + p["id"]) * 0.06
-		tall = 2.0 - wide
+	var act: int = p["act"]
+	var squash: float = a["squash"]
+	var v: Vector2 = a["vel"]
+	var wide := 1.08 - squash * 0.8
+	var tall := 1.0 + squash
+	var wobble := 0.0
+	if act == Abilities.ROLL:
+		up = Vector2.from_angle(a["spin"] - PI / 2)
+		wide = 1.0
+		tall = 1.0
+		grounded = false
+	elif grounded:
+		var walking: bool = p["flags"] & Snapshot.WALKING != 0
+		var wave := sin(_clock * (16.0 if walking else 3.6) + p["id"]) * (0.07 if walking else 0.035)
+		wide += wave
+		tall -= wave
+		wobble = 1.0
 	else:
-		var v: Vector2 = _speed.get(p["id"], Vector2.ZERO)
 		var stretch := clampf(v.length() / 3200.0, 0.0, 0.28)
 		if v.length() > 60.0:
-			up = -v.normalized()
-			right = Vector2(-up.y, up.x)
-		wide = 1.0 - stretch
-		tall = 1.0 + stretch
+			up = -v.normalized() if v.y > 0.0 else v.normalized()
+		wide -= stretch
+		tall += stretch
+	if act in [Abilities.GRENADE, Abilities.BOW, Abilities.SMOKE, Abilities.THROW, Abilities.ROLL, Abilities.TIME_STOP]:
+		# Tremble de plus en plus pendant la charge.
+		c += Vector2(randf_range(-1, 1), randf_range(-1, 1)) * p["charge"] * 2.0
+	var right := Vector2(-up.y, up.x)
 	var pts := PackedVector2Array()
-	for i in 28:
-		var a := i * TAU / 28.0
-		var x := cos(a) * wide
-		var y := sin(a)
+	var lit := PackedVector2Array()
+	# L'ombre reste en bas à droite du monde, quelle que soit la posture.
+	var shift := Vector2(-0.09, -0.1) * r
+	for i in 32:
+		var t := i * TAU / 32.0
+		var x := cos(t) * wide
+		var y := sin(t)
 		# Au sol, le dessous du slime s'aplatit contre la surface.
 		if y < 0.0:
 			y = -pow(-y, 0.45) if grounded else y * tall
 		else:
 			y *= tall
-		pts.append(c + right * x * r + up * y * r)
-	draw_colored_polygon(pts, Color(color, alpha))
-	pts.append(pts[0])
-	draw_polyline(pts, Color(color.darkened(0.4), alpha), 3.0, true)
-	draw_circle(c + right * r * -0.4 + up * r * 0.5, r * 0.14, Color(1, 1, 1, 0.5 * alpha), true, -1.0, true)
-	for side: float in [-1.0, 1.0]:
-		var eye := c + right * side * r * 0.34 + up * r * 0.18 + look * r * 0.16
-		draw_circle(eye, r * 0.25, Color(1, 1, 1, alpha), true, -1.0, true)
-		draw_circle(eye + look * r * 0.1, r * 0.13, Color(0.08, 0.08, 0.12, alpha), true, -1.0, true)
+		var ripple := 1.0 + sin(t * 3.0 + _clock * 5.0 + p["id"]) * 0.012 * wobble
+		pts.append(c + (right * x + up * y) * r * ripple)
+		lit.append(c + shift + (right * x + up * y) * r * ripple * 0.86)
+	Ink.shape(self, pts, Color(color.darkened(0.2), alpha), 3.6 * clampf(p["scale"], 0.7, 1.5))
+	draw_colored_polygon(lit, Color(color, alpha))
+	_draw_face(p, c, r, up, right, look, alpha, a, owner)
+	if Net.players.has(owner):
+		var facing := 1.0 if look.dot(right) >= 0.0 else -1.0
+		Hats.draw(self, Net.players[owner]["hat"], c + up * r * (0.86 * tall), up, r, facing, _clock, alpha)
 
+
+func _draw_face(p: Dictionary, c: Vector2, r: float, up: Vector2, right: Vector2, look: Vector2, alpha: float, a: Dictionary, owner: int) -> void:
+	var mood := 0
+	if _bubbles.has(p["id"]):
+		mood = 3
+	elif p["act"] >= 0:
+		mood = 1
+	elif not p["flags"] & Snapshot.GROUNDED and (a["vel"] as Vector2).y > 620.0:
+		mood = 2
+	var kind: int = Net.players[owner]["color"] if Net.players.has(owner) else 0
+	Ink.face(self, kind, c, r, up, right * look.dot(right) + up * look.dot(up), mood, a["blink"] < 0.0, alpha)
+
+
+func _draw_rock(c: Vector2, r: float, color: Color, spin: float) -> void:
+	var pts := PackedVector2Array()
+	for i in 11:
+		var d := Vector2.from_angle(i * TAU / 11.0 + spin)
+		pts.append(c + d * r * (1.14 if i % 2 else 0.98))
+	Ink.shape(self, pts, Color("a39a90"), 4.0)
+	for i in 3:
+		var d := Vector2.from_angle(spin + i * 2.1)
+		draw_polyline([c + d * r * 0.95, c + d.rotated(0.25) * r * 0.62, c + d.rotated(-0.1) * r * 0.42], Ink.INK, 3.0, true)
+	draw_circle(c, r * 0.36, color, true, -1.0, true)
+	for side: float in [-1.0, 1.0]:
+		var eye := c + Vector2(side * r * 0.14, 0).rotated(spin)
+		draw_circle(eye, r * 0.1, Color.WHITE)
+		draw_circle(eye, r * 0.05, Color.BLACK)
+
+
+func _draw_built(p: Dictionary, c: Vector2, color: Color, look: Vector2) -> void:
+	draw_set_transform(c, look.angle())
+	var half := Sim.built_half(p["charge"])
+	Ink.shape(self, PlatformView._capsule(half, 25.0), color, 4.0)
+	draw_set_transform(Vector2.ZERO)
+	Ink.face(self, Net.players[p["owner"]]["color"] if Net.players.has(p["owner"]) else 0, c, 25.0, Vector2.UP, Vector2.ZERO, 1, false)
+
+
+func _draw_drill(c: Vector2, r: float, color: Color, back: Vector2) -> void:
+	var n := back.orthogonal()
+	Ink.shape(self, Ink.blot(c + back * r * 0.35, r * 0.85, 2), color, 3.6)
+	var tip := c - back * r * 1.75
+	draw_colored_polygon([c + n * r * 0.85, tip, c - n * r * 0.85], Color("c9c1b1"))
+	for i in 4:
+		var t := fposmod(_clock * 3.0 + i * 0.25, 1.0)
+		var at := c.lerp(tip, t)
+		var w := r * 0.85 * (1.0 - t)
+		draw_line(at + n * w - back * 4.0, at - n * w + back * 4.0, Ink.INK, 3.4, true)
+	draw_polyline([c + n * r * 0.85, tip, c - n * r * 0.85, c + n * r * 0.85], Ink.INK, 4.0, true)
+	for side: float in [-1.0, 1.0]:
+		draw_circle(c + back * r * 0.5 + n * side * r * 0.3, r * 0.12, Ink.INK, true, -1.0, true)
+
+
+func _draw_rope(from: Vector2, to: Vector2) -> void:
+	var pts := PackedVector2Array()
+	var n := (to - from).normalized().orthogonal()
+	for i in 13:
+		var t := i / 12.0
+		pts.append(from.lerp(to, t) + n * sin(t * PI * 3.0 + _clock * 18.0) * 4.0 * sin(t * PI))
+	draw_polyline(pts, Ink.INK, 7.0, true)
+	draw_polyline(pts, Color("d9b57c"), 3.0, true)
+
+
+## Ce qui se dessine sous le slime : visées, faisceaux.
+func _draw_act_under(p: Dictionary, c: Vector2, r: float, look: Vector2, mine: bool) -> void:
+	var act: int = p["act"]
+	var tint := Icons.TINTS[act]
+	match act:
+		Abilities.BEAM:
+			var end: Vector2 = p["point"]
+			if p["flags"] & Snapshot.PHASE:
+				var pulse := 1.0 + 0.22 * sin(_clock * 45.0)
+				draw_line(c, end, Ink.INK, 34.0 * pulse, true)
+				draw_line(c, end, tint, 24.0 * pulse, true)
+				draw_line(c, end, Ink.PAPER, 8.0 * pulse, true)
+				Ink.shape(self, Ink.blot(end, 22.0 * pulse, int(_clock * 12.0), 9), Ink.PAPER, 5.0)
+			else:
+				draw_line(c, c + look * 900.0, Color(tint, 0.35), 2.0, true)
+		Abilities.MAGNET:
+			var n := look.orthogonal()
+			for i in 6:
+				var t := 1.0 - fposmod(_clock * 1.6 + i / 6.0, 1.0)
+				var far := t * Sim.MAGNET_RANGE
+				var w := 34.0 + far * 0.13
+				draw_line(c + look * far + n * w, c + look * far - n * w, Color(tint, 0.4 * (1.0 - t)), 3.0, true)
+			draw_line(c + n * 30.0, c + look * Sim.MAGNET_RANGE + n * 128.0, Color(tint, 0.18), 2.0, true)
+			draw_line(c - n * 30.0, c + look * Sim.MAGNET_RANGE - n * 128.0, Color(tint, 0.18), 2.0, true)
+		Abilities.BLINK_GUN, Abilities.GROWTH, Abilities.SHRINK, Abilities.DUPLICATOR:
+			draw_line(c + look * r, c + look * (1100.0 if mine else 160.0), Color(tint, 0.35 + 0.15 * sin(_clock * 20.0)), 2.5, true)
+
+
+## Ce qui se dessine par-dessus : armes tenues, jauges de charge.
+func _draw_act_over(p: Dictionary, c: Vector2, r: float, look: Vector2, phase: bool) -> void:
+	var act: int = p["act"]
+	var charge: float = p["charge"]
+	var tint := Icons.TINTS[act]
+	var hand := c + look * (r + 9.0)
+	var n := look.orthogonal()
+	match act:
+		Abilities.BOW:
+			var pull := look * -13.0 * charge
+			draw_arc(hand - look * 12.0, 25.0, look.angle() - 1.15, look.angle() + 1.15, 14, Color("7a4b2a"), 5.0, true)
+			var top := hand - look * 12.0 + Vector2.from_angle(look.angle() - 1.15) * 25.0
+			var low := hand - look * 12.0 + Vector2.from_angle(look.angle() + 1.15) * 25.0
+			draw_polyline([top, hand + pull - look * 4.0, low], Color.WHITE, 1.8, true)
+			draw_line(hand + pull, hand + pull + look * 32.0, Color("e8c39e"), 4.0, true)
+		Abilities.GRENADE, Abilities.SMOKE:
+			draw_circle(hand, 10.0, Color("3f7d20") if act == Abilities.GRENADE else Color("8a93a6"), true, -1.0, true)
+			_draw_arc_preview(p, c, look, charge)
+		Abilities.BLINK_GUN, Abilities.GROWTH, Abilities.SHRINK, Abilities.DUPLICATOR:
+			draw_line(hand - look * 8.0, hand + look * 16.0, Color("39415a"), 13.0, true)
+			draw_circle(hand + look * 18.0, 7.0 + 2.0 * sin(_clock * 18.0), tint, true, -1.0, true)
+		Abilities.MAGNET:
+			for side: float in [-1.0, 1.0]:
+				draw_line(hand + n * side * 13.0 - look * 6.0, hand + n * side * 13.0 + look * 8.0, tint, 9.0)
+				draw_line(hand + n * side * 13.0 + look * 8.0, hand + n * side * 13.0 + look * 16.0, Color.WHITE, 9.0)
+			draw_line(hand + n * 17.0 - look * 6.0, hand - n * 17.0 - look * 6.0, tint, 9.0)
+		Abilities.MISSILE:
+			draw_rect(Rect2(hand - Vector2(9, 7), Vector2(18, 14)), Color("39415a"))
+			draw_circle(hand, 3.5, Color("ff3b3b") if fmod(_clock, 0.3) < 0.15 else Color("7a1f1f"))
+		Abilities.TIME_STOP:
+			for i in 2:
+				draw_arc(c, r + 20.0 + i * 13.0, -PI / 2, -PI / 2 + TAU * charge, 40, Color(tint, 0.9 - i * 0.4), 6.0 - i * 2.0, true)
+			for i in 12:
+				var d := Vector2.from_angle(i * TAU / 12.0)
+				draw_line(c + d * (r + 42.0), c + d * (r + 50.0), Color(tint, 0.7), 3.0, true)
+			var hand_dir := Vector2.from_angle(-PI / 2 + _clock * (2.0 + charge * 26.0))
+			draw_line(c + hand_dir * (r + 8.0), c + hand_dir * (r + 40.0), Color.WHITE, 3.5, true)
+		Abilities.PUSH:
+			for i in 2:
+				draw_arc(c - Vector2.from_angle(p["normal"]) * r, 30.0 + fposmod(_clock * 60.0 + i * 24.0, 48.0), 0, TAU, 28, Color(tint, 0.45), 3.0, true)
+		Abilities.METEOR:
+			if not phase:
+				draw_arc(c, r + 12.0, 0, TAU * maxf(0.05, charge), 30, tint, 5.0, true)
+				draw_line(c, c + Vector2(clampf(look.x, -0.8, 0.8), maxf(look.y, 0.6)).normalized() * 700.0, Color(tint, 0.3), 3.0, true)
+	if act in [Abilities.GRENADE, Abilities.BOW, Abilities.SMOKE, Abilities.THROW, Abilities.ROLL] and not phase:
+		draw_arc(c, r + 13.0, -PI / 2, TAU - PI / 2, 30, Color(0, 0, 0, 0.3), 5.0, true)
+		draw_arc(c, r + 13.0, -PI / 2, -PI / 2 + TAU * maxf(0.02, charge), 30, Color.WHITE if charge >= 1.0 and fmod(_clock, 0.2) < 0.1 else tint, 5.0, true)
+
+
+func _draw_arc_preview(p: Dictionary, c: Vector2, look: Vector2, charge: float) -> void:
+	if p["id"] != Net.my_id():
+		return
+	var v := look * lerpf(480.0, 1350.0 if p["act"] == Abilities.GRENADE else 1200.0, charge)
+	for i in range(1, 11):
+		var t := i * 0.055
+		draw_circle(c + v * t + Vector2(0, 650.0 * t * t), 4.0 - i * 0.28, Color(1, 1, 1, 0.7 - i * 0.055))
+
+
+func _draw_bubble(c: Vector2, text: String, left: float) -> void:
+	var pop := minf(1.0, (1.8 - left) * 9.0) * minf(1.0, left * 5.0)
+	var w := _font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, 30).x + 36.0
+	draw_set_transform(c + Vector2(0, -92), sin(_clock * 9.0) * 0.04, Vector2.ONE * maxf(0.01, pop))
+	Ink.shape(self, PackedVector2Array([Vector2(-w / 2, -26), Vector2(w / 2 - 5, -29), Vector2(w / 2, 13), Vector2(8, 15), Vector2(-5, 36), Vector2(-10, 16), Vector2(-w / 2 + 4, 17)]), Ink.PAPER, 3.5)
+	draw_string(_font, Vector2(-w / 2, 4), text, HORIZONTAL_ALIGNMENT_CENTER, w, 30, Ink.INK)
+	draw_set_transform(Vector2.ZERO)
+
+
+# --- Objets ------------------------------------------------------------------
 
 func _draw_entity(e: Dictionary) -> void:
 	var c: Vector2 = _shown.get("e%d" % e["id"], e["pos"])
 	var r: float = e["radius"]
 	var dir := Vector2.from_angle(e["angle"])
+	var n := dir.orthogonal()
 	var age: float = e["age"]
+	var tint := color_of(e["owner"])
+	if e["gone"]:
+		draw_arc(c, r + 5.0, _clock * 3.0, _clock * 3.0 + 4.0, 16, Color(Icons.TINTS[Abilities.BLINK_GUN], 0.6), 3.0, true)
+		return
 	match int(e["kind"]):
-		Sim.Kind.GRENADE:
-			var hot := fmod(age * (3.0 + age * 5.0), 1.0) > 0.5
-			draw_circle(c, r + 2.0, Color("ff5d5d") if hot else Color("3f7d20"), true, -1.0, true)
-			draw_circle(c - Vector2(3, 3), r * 0.35, Color(1, 1, 1, 0.5), true, -1.0, true)
+		Sim.Kind.GRENADE, Sim.Kind.SMOKE:
+			var smoke: bool = e["kind"] == Sim.Kind.SMOKE
+			var hot := not smoke and fmod(age * (2.0 + age * 2.5), 1.0) > 0.5
+			var turn := Vector2.from_angle(_clock * 6.0 + e["id"])
+			draw_line(c + turn * r, c + turn * (r + 9.0), Ink.INK, 11.0)
+			Ink.shape(self, Ink.blot(c, r + 2.0, 1, 14), Ink.PAPER if hot else Color("a89a84") if smoke else Color("6f7f3a"), 3.5)
+			draw_line(c - turn.orthogonal() * r * 0.7, c + turn.orthogonal() * r * 0.7, tint, 5.0, true)
 		Sim.Kind.ARROW:
-			draw_line(c - dir * 44.0, c, Color("6b4226"), 5.0, true)
-			var n := dir.orthogonal()
-			draw_colored_polygon([c + dir * 12.0, c + n * 8.0 - dir * 5.0, c - n * 8.0 - dir * 5.0], Color("f1f3f5"))
-			draw_line(c - dir * 44.0, c - dir * 32.0, _color(e["owner"]), 10.0, true)
+			var s := r / 7.0
+			var fade := 1.0 if e["phase"] == 0 else clampf((9.0 - age) * 1.0, 0.0, 1.0) if age > 8.0 else 1.0
+			draw_line(c - dir * 44.0 * s, c, Color(Color("6b4226"), fade), 5.0 * s, true)
+			draw_colored_polygon([c + dir * 13.0 * s, c + n * 8.0 * s - dir * 5.0 * s, c - n * 8.0 * s - dir * 5.0 * s], Color(Color("f1f3f5"), fade))
+			for side: float in [-1.0, 1.0]:
+				draw_line(c - dir * 34.0 * s, c - dir * 47.0 * s + n * side * 8.0 * s, Color(tint, fade), 4.5 * s, true)
+				draw_line(c - dir * 27.0 * s, c - dir * 40.0 * s + n * side * 8.0 * s, Color(tint, fade), 4.5 * s, true)
 		Sim.Kind.HOLE:
 			var open := clampf(age / 0.7, 0.15, 1.0)
-			for i in 4:
-				var a := _clock * (3.0 + i) + i * 1.7
-				draw_arc(c, r * open * (1.3 + i * 0.75), a, a + 3.6, 24, Color("9b5de5", 0.7 - i * 0.15), 5.0, true)
-			draw_circle(c, r * open * 1.1, Color("0b0614"), true, -1.0, true)
-		Sim.Kind.GROW, Sim.Kind.SHRINK:
-			var tint := Icons.TINTS[Abilities.GROW if e["kind"] == Sim.Kind.GROW else Abilities.SHRINK]
-			draw_line(c - dir * 40.0, c, Color(tint, 0.45), r, true)
-			draw_circle(c, r, tint, true, -1.0, true)
-			draw_circle(c, r * 0.5, Color.WHITE, true, -1.0, true)
+			var glow := Icons.TINTS[Abilities.BLACK_HOLE]
+			for i in 9:
+				# Des coups de pinceau aspirés en spirale.
+				var u := fposmod(i / 9.0 - _clock * 0.55, 1.0)
+				var a := i * 2.4 - u * 2.6
+				var far := r * open * (1.1 + u * 2.6)
+				Ink.stroke(self, c + Vector2.from_angle(a) * far, c + Vector2.from_angle(a + 0.62) * far * 0.8, 9.0 * (1.0 - u * 0.6), Ink.INK)
+			draw_colored_polygon(Ink.blot(c, r * open * 1.2, int(_clock * 8.0)), Ink.INK)
+			draw_circle(c, r * open * 0.3, tint, true, -1.0, true)
 		Sim.Kind.MISSILE:
-			var n := dir.orthogonal()
-			draw_circle(c - dir * 18.0, 7.0 + 3.0 * sin(_clock * 40.0), Color("ffd166"))
-			draw_colored_polygon([c + dir * 20.0, c + n * 8.0 + dir * 6.0, c + n * 8.0 - dir * 14.0,
-					c - n * 8.0 - dir * 14.0, c - n * 8.0 + dir * 6.0], _color(e["owner"]))
+			var s := r / 11.0
+			Ink.stroke(self, c - dir * 12.0 * s, c - dir * (34.0 + randf() * 12.0) * s, 15.0 * s, Color("e0632f"))
+			draw_polyline([c + dir * 24.0 * s, c + n * 9.0 * s + dir * 6.0 * s, c + n * 17.0 * s - dir * 18.0 * s, c - n * 17.0 * s - dir * 18.0 * s, c - n * 9.0 * s + dir * 6.0 * s, c + dir * 24.0 * s], Ink.INK, 7.0 * s, true)
+			for side: float in [-1.0, 1.0]:
+				draw_colored_polygon([c + n * side * 7.0 * s - dir * 4.0 * s, c + n * side * 16.0 * s - dir * 17.0 * s, c + n * side * 7.0 * s - dir * 14.0 * s], tint.darkened(0.3))
+			draw_colored_polygon([c + n * 8.0 * s + dir * 6.0 * s, c + n * 8.0 * s - dir * 14.0 * s,
+					c - n * 8.0 * s - dir * 14.0 * s, c - n * 8.0 * s + dir * 6.0 * s], Ink.PAPER)
+			draw_colored_polygon([c + dir * 22.0 * s, c + n * 8.0 * s + dir * 6.0 * s, c - n * 8.0 * s + dir * 6.0 * s], tint)
 		Sim.Kind.MINE:
-			var armed := age > 1.0
-			draw_circle(c, r, Color("343a46"), true, -1.0, true)
-			var lit := armed and fmod(_clock, 0.6) < 0.3
-			draw_circle(c, r * 0.45, Color("ff3b3b") if lit else Color("6a2020"), true, -1.0, true)
+			var armed := age > Sim.MINE_ARM
+			var angry: bool = e["phase"] == 1
+			for i in 8:
+				var d := Vector2.from_angle(i * TAU / 8.0 + _clock * (0.6 if not angry else 9.0))
+				draw_line(c + d * r * 0.8, c + d * r * 1.45, Ink.INK, 5.0, true)
+			draw_circle(c, r + 2.0, Ink.INK, true, -1.0, true)
+			draw_circle(c, r, Color("8d8478"), true, -1.0, true)
+			var lit := angry or (armed and fmod(_clock, 0.6) < 0.3)
+			draw_circle(c, r * 0.45, Icons.HIT if lit else Ink.INK, true, -1.0, true)
 			if armed:
-				draw_arc(c, 60.0, 0, TAU, 32, Color(1, 0.3, 0.3, 0.18), 2.0, true)
+				for i in 12:
+					var a := i * TAU / 12.0
+					draw_arc(c, Sim.MINE_RANGE * r / 14.0, a, a + 0.2, 4, Icons.HIT if angry else Color(Ink.INK, 0.45), 3.5)
 		Sim.Kind.TOTEM:
-			draw_circle(c, 24.0 + 3.0 * sin(_clock * 3.0), Color("ffe066", 0.22))
-			Icons.draw(self, Abilities.REVIVE, c, 20.0)
-			draw_circle(c + Vector2(0, -8), 4.0, _color(e["owner"]), true, -1.0, true)
+			# Une petite croix de bois, avec la couleur de son propriétaire.
+			for w: Array in [[15.0, Ink.INK], [8.0, Color("b98d5f")]]:
+				draw_line(c + Vector2(1, 24), c + Vector2(-2, -30), w[1], w[0])
+				draw_line(c + Vector2(-19, -12), c + Vector2(18, -15), w[1], w[0])
+			draw_line(c + Vector2(-9, -3), c + Vector2(8, -4), tint, 7.0)
+		Sim.Kind.ENGINE:
+			var up := -dir
+			var side := up.orthogonal()
+			draw_colored_polygon([c + side * r * 1.1 - up * r * 0.6, c - side * r * 1.1 - up * r * 0.6, c - side * r * 0.7 + up * r * 0.7, c + side * r * 0.7 + up * r * 0.7], Ink.INK)
+			draw_colored_polygon([c + side * r * 0.6 + up * r * 0.6, c - side * r * 0.6 + up * r * 0.6, c - side * r * 1.0 + up * r * 1.6, c + side * r * 1.0 + up * r * 1.6], Color("8d8478"))
+			draw_line(c + side * r * 0.9, c - side * r * 0.9, tint, 5.0, true)
+		Sim.Kind.SPIKE:
+			_draw_spike(c, dir, n, age, r / 4.0)
+		Sim.Kind.BOULDER:
+			var turn: float = _clock * 5.0 + e["id"]
+			var earth: Color = _bg.palette()["earth"]
+			var pts := PackedVector2Array()
+			for i in 8:
+				pts.append(c + Vector2.from_angle(i * TAU / 8.0 + turn) * r * (1.12 if i % 2 else 0.94))
+			Ink.shape(self, pts, earth.lightened(0.08), 3.5)
+			draw_colored_polygon([pts[0], pts[1], pts[2], pts[3]], _bg.palette()["grass"])
+		Sim.Kind.COIL:
+			_draw_coil(e, c, r, tint)
+		Sim.Kind.MARKER:
+			for i in 3:
+				var rise := fposmod(_clock * 0.8 + i / 3.0, 1.0)
+				draw_set_transform(c + Vector2(0, 8.0 - rise * 44.0), 0.0, Vector2(1, 0.32))
+				draw_arc(Vector2.ZERO, 24.0, 0, TAU, 28, Color(Icons.TINTS[Abilities.TELEPORT], 0.9 * (1.0 - rise)), 4.5, true)
+			draw_set_transform(Vector2.ZERO)
+			draw_circle(c, 7.0, tint, true, -1.0, true)
+		Sim.Kind.HOOK:
+			draw_circle(c, 8.0, Ink.INK, true, -1.0, true)
+			for side: float in [-1.0, 0.0, 1.0]:
+				draw_line(c, c + dir.rotated(side * 0.8) * 18.0, Ink.INK, 4.5, true)
 
 
-func _draw_hud() -> void:
-	# Scores
-	var ids := Net.players.keys()
-	var width := minf(150.0, (SIZE.x - 60.0) / maxf(1.0, ids.size()))
-	var x := SIZE.x / 2 - width * (ids.size() - 1) / 2.0
-	var alive := {}
-	for p: Dictionary in _state["players"]:
-		alive[p["id"]] = p["flags"] & Snapshot.ALIVE != 0
-	for id: int in ids:
-		var fade := 1.0 if alive.get(id, false) else 0.35
-		draw_circle(Vector2(x, 34), 20, Color(_color(id), fade), true, -1.0, true)
-		_text(str(Net.players[id]["score"]), Vector2(x, 42), 24, Color(1, 1, 1, fade))
-		_text(Net.players[id]["name"], Vector2(x, 76), 16, Color(1, 1, 1, fade))
-		x += width
-
-	var time: float = _state["time"]
-	if time < Sim.START_DELAY:
-		_text(str(ceili(Sim.START_DELAY - time)), SIZE / 2, 150, Color.WHITE)
-	elif time < Sim.START_DELAY + 0.6:
-		_text("BASTON !", SIZE / 2, 130, Color("ffd166"))
-	elif time > Sim.SUDDEN_DEATH and time < Sim.SUDDEN_DEATH + 2.5:
-		_text("L'EAU MONTE !", Vector2(SIZE.x / 2, 260), 84, Color("ff6b6b"))
-
-	var me := {}
-	for p: Dictionary in _state["players"]:
-		if p["id"] == Net.my_id():
-			me = p
-	if me.is_empty():
-		_text("Tu entres à la prochaine manche", Vector2(SIZE.x / 2, SIZE.y - 40), 30, Color.WHITE)
+func _draw_spike(c: Vector2, dir: Vector2, n: Vector2, age: float, s: float) -> void:
+	var length := Sim.spike_length(age) * s
+	if length < 4.0:
+		# Le sol tremble avant que la pointe ne sorte.
+		for i in 3:
+			draw_line(c + n * (i - 1) * 9.0, c + n * (i - 1) * 13.0 + dir * (8.0 + randf() * 12.0), Ink.INK, 4.5, true)
 		return
-	if not me["flags"] & Snapshot.ALIVE:
+	for side: float in [-1.0, 1.0]:
+		draw_colored_polygon([c + n * side * 10.0 * s, c + (dir + n * side * 0.45) * length * 0.42, c + n * side * 26.0 * s], Color("8d8478"))
+	draw_colored_polygon([c - n * 17.0 * s, c + dir * length, c], Ink.PAPER)
+	draw_colored_polygon([c, c + dir * length, c + n * 17.0 * s], Color("c9c1b1"))
+	draw_polyline([c - n * 17.0 * s, c + dir * length, c + n * 17.0 * s], Ink.INK, 4.5, true)
+
+
+func _draw_coil(e: Dictionary, c: Vector2, r: float, tint: Color) -> void:
+	var glow := Icons.TINTS[Abilities.TESLA]
+	if e["link"] != 0 and e["age"] > Sim.COIL_ARM and e["id"] > e["link"]:
+		for o: Dictionary in _state["entities"]:
+			if o["id"] == e["link"] and not o["gone"]:
+				_draw_lightning(c, _shown.get("e%d" % o["id"], o["pos"]), glow)
+	Ink.shape(self, Ink.blot(c, r, 3, 14), Color("b98d5f"), 3.5)
+	for i in 2:
+		draw_arc(c, r * (0.45 + i * 0.3), 0.3, TAU - 0.2, 16, Ink.INK, 2.5, true)
+	draw_circle(c, r * 0.32, tint, true, -1.0, true)
+
+
+func _draw_lightning(a: Vector2, b: Vector2, glow: Color) -> void:
+	var n := (b - a).normalized().orthogonal()
+	var steps := clampi(int(a.distance_to(b) / 34.0), 3, 40)
+	for strand in 2:
+		var pts := PackedVector2Array([a])
+		for i in range(1, steps):
+			pts.append(a.lerp(b, float(i) / steps) + n * randf_range(-15, 15))
+		pts.append(b)
+		draw_polyline(pts, Ink.INK, 10.0 - strand * 4.0, true)
+		draw_polyline(pts, Color("f0c04a"), 5.0 - strand * 2.0, true)
+
+
+func _draw_cloud(e: Dictionary, ink: bool) -> void:
+	if e["gone"]:
 		return
-	for i in Abilities.SLOTS:
-		var c := Vector2(SIZE.x / 2 + (i - 1) * 110.0, SIZE.y - 72.0)
-		var left: float = me["cooldowns"][i]
-		draw_circle(c, 40, Color(0.08, 0.1, 0.16, 0.8), true, -1.0, true)
-		Icons.draw(self, me["abilities"][i], c, 26)
-		if left > 0.0:
-			var pie := PackedVector2Array([c])
-			for j in 25:
-				pie.append(c + Vector2.from_angle(-PI / 2 - TAU * left * j / 24.0) * 40.0)
-			if left > 0.02:
-				draw_colored_polygon(pie, Color(0.05, 0.06, 0.1, 0.72))
-		else:
-			draw_arc(c, 40, 0, TAU, 40, Color("ffd166"), 3.0, true)
-		_text((SLOT_PADS if using_pad else SLOT_KEYS)[i], c + Vector2(0, 62), 18, Color.WHITE)
+	var c: Vector2 = _shown.get("e%d" % e["id"], e["pos"])
+	var r: float = e["radius"] * clampf(e["age"] * 3.0, 0.2, 1.0)
+	var hot: bool = e["phase"] == 1
+	var base := Color("e0632f") if hot else Color("d9ccb0")
+	for i in 5:
+		var d := Vector2.from_angle(i * TAU / 5.0 + _clock * 0.3 + e["id"]) * r * 0.5
+		draw_circle(c + d, r * (0.62 + 0.1 * sin(i * 2.0 + e["id"])) + (5.0 if ink else 0.0), Ink.INK if ink else base, true, -1.0, true)
+		if not ink and i % 2:
+			draw_arc(c + d * 0.7, r * 0.3, -2.6, -0.9, 8, Color("a89a84") if not hot else Color("f0c04a"), 4.0, true)
 
 
 func _text(text: String, at: Vector2, size: int, color: Color) -> void:
 	var start := at - Vector2(300, 0)
-	# Centre verticalement les très gros textes autour du point demandé.
-	if size >= 80:
-		start.y += size * 0.35
-	draw_string_outline(_font, start, text, HORIZONTAL_ALIGNMENT_CENTER, 600, size, maxi(4, size / 8), Color(0.08, 0.1, 0.16, color.a))
+	draw_string_outline(_font, start, text, HORIZONTAL_ALIGNMENT_CENTER, 600, size, 7, Color(Ink.INK, color.a))
 	draw_string(_font, start, text, HORIZONTAL_ALIGNMENT_CENTER, 600, size, color)

@@ -1,6 +1,7 @@
 extends SceneTree
 ## Tests sans affichage de la simulation :
 ##   godot --headless --path . --script res://tests/test_sim.gd
+## Un seul groupe : ajouter  -- --part=base  (ou powers, bots)
 
 const Abilities = preload("res://game/abilities.gd")
 const Bot = preload("res://game/bot.gd")
@@ -8,21 +9,48 @@ const Maps = preload("res://game/maps.gd")
 const Sim = preload("res://game/sim.gd")
 const Snapshot = preload("res://game/snapshot.gd")
 
+const FIRE := 2                 ## Bouton du premier pouvoir.
+
 var _failures := 0
 
 
 func _init() -> void:
 	seed(1234)
-	_test_sanitize()
-	_test_spawns()
-	_test_walk_around()
-	_test_jump_lands()
-	_test_arrow_kills()
-	_test_dash_kills_and_rock_resists()
-	_test_revive()
-	_test_every_ability_runs()
-	_test_snapshot_round_trip()
-	_test_bot_matches()
+	var part := ""
+	for a in OS.get_cmdline_user_args():
+		if a.begins_with("--part="):
+			part = a.get_slice("=", 1)
+	if part in ["", "base"]:
+		_test_sanitize()
+		_test_spawns()
+		_test_walk_around()
+		_test_jump_lands()
+		_test_snapshot_round_trip()
+		_test_modifiers()
+	if part in ["", "powers"]:
+		_test_dash_and_rock()
+		_test_bow()
+		_test_explosives()
+		_test_smoke_chain()
+		_test_engine_and_push()
+		_test_blink_gun()
+		_test_resize()
+		_test_spike()
+		_test_time_stop()
+		_test_platform()
+		_test_revive()
+		_test_roll_and_meteor()
+		_test_black_holes()
+		_test_throw_and_magnet()
+		_test_tesla()
+		_test_teleport()
+		_test_drill()
+		_test_grapple()
+		_test_beam()
+		_test_duplicator()
+		_test_every_ability_runs()
+	if part in ["", "bots"]:
+		_test_bot_matches()
 	print("ECHECS : %d" % _failures if _failures else "TOUS LES TESTS PASSENT")
 	quit(1 if _failures else 0)
 
@@ -34,18 +62,29 @@ func _check(ok: bool, what: String) -> void:
 
 
 ## Deux joueurs face à face sur la grande plateforme de la première arène.
-func _duel(first: Array, second := [Abilities.MINE, Abilities.GROW, Abilities.GUST]) -> Sim:
+func _duel(first: int, second := Abilities.PUSH) -> Sim:
 	var sim := Sim.new()
-	sim.setup(0, [{"id": 1, "abilities": first}, {"id": 2, "abilities": second}])
+	sim.setup(0, [
+		{"id": 1, "abilities": [first, Abilities.SMOKE if first != Abilities.SMOKE else Abilities.BOW, Abilities.GUST if first != Abilities.GUST else Abilities.BOW]},
+		{"id": 2, "abilities": [second, Abilities.TIME_STOP if second != Abilities.TIME_STOP else Abilities.BOW, Abilities.DRILL if second != Abilities.DRILL else Abilities.BOW]}])
 	sim.time = Sim.START_DELAY
 	for i in 2:
 		var p := sim.players[i]
 		p.shield_t = 0.0
-		p.pos = Vector2(860 + i * 200, 700)
-		p.plat = null
-		sim._land_if_touching(p, true)
+		p.cooldowns.fill(0.0)
+		_place(sim, p, Vector2(860 + i * 200, 700))
 	_run(sim, 30)
 	return sim
+
+
+func _place(sim: Sim, p: Sim.Player, at: Vector2) -> void:
+	p.pos = at
+	p.plat = null
+	p.vel = Vector2.ZERO
+	for pl in sim.platforms:
+		if pl.distance(at) < 90.0:
+			p.pos = pl.snap(at, p.radius())
+	sim._land_if_touching(p, true)
 
 
 func _run(sim: Sim, ticks: int, inputs := {}) -> void:
@@ -53,12 +92,26 @@ func _run(sim: Sim, ticks: int, inputs := {}) -> void:
 		sim.step(inputs)
 
 
-func _press(sim: Sim, id: int, button: int, aim := 0.0) -> void:
-	sim.step({id: {"move": Vector2.ZERO, "aim": aim, "buttons": button}})
+## Maintient un bouton pendant ticks, puis le lâche.
+func _use(sim: Sim, id: int, aim := 0.0, ticks := 1, move := Vector2.ZERO, button := FIRE) -> void:
+	_run(sim, ticks, {id: {"move": move, "aim": aim, "buttons": button}})
+	sim.step({id: {"move": move, "aim": aim, "buttons": 0}})
 
+
+func _count(sim: Sim, kind: int) -> int:
+	return sim.entities.filter(func(e: Sim.Entity) -> bool: return e.kind == kind).size()
+
+
+# --- Base --------------------------------------------------------------------
 
 func _test_sanitize() -> void:
-	_check(Abilities.sanitize([5, 5, 99, -1, "x"]) == ([5, 0, 1] as Array[int]),"pouvoirs invalides corrigés")
+	_check(Abilities.sanitize([5, 5, 99, -1, "x"]) == ([5, 1, 2] as Array[int]), "pouvoirs invalides corrigés")
+	_check(Abilities.sanitize([0, 0, 0]) == ([0, 0, 0] as Array[int]), "le hasard peut être pris trois fois")
+	var fair := true
+	for i in 200:
+		var r := Abilities.roll([0, 5, 0])
+		fair = fair and r[1] == 5 and r[0] != 0 and r[2] != 0 and r[0] != r[2] and r[0] != 5 and r[2] != 5
+	_check(fair, "le hasard donne de vrais pouvoirs, sans doublon")
 
 
 func _test_spawns() -> void:
@@ -73,7 +126,7 @@ func _test_spawns() -> void:
 
 
 func _test_walk_around() -> void:
-	var sim := _duel([0, 1, 2])
+	var sim := _duel(1)
 	sim.remove_player(2)
 	var p := sim.players[0]
 	var upside_down := false
@@ -86,43 +139,186 @@ func _test_walk_around() -> void:
 
 
 func _test_jump_lands() -> void:
-	var sim := _duel([0, 1, 2])
+	var sim := _duel(1)
 	var p := sim.players[0]
 	# À l'écart de la plateforme du dessus, sous laquelle on s'accrocherait.
 	p.pos.x = 730.0
 	_run(sim, 1)
 	var start := p.pos.y
-	_press(sim, 1, Sim.BTN_JUMP)
 	var top := start
-	for i in 120:
+	for i in 121:
 		sim.step({1: {"move": Vector2.ZERO, "aim": 0.0, "buttons": Sim.BTN_JUMP}})
 		top = minf(top, p.pos.y)
 	_check(start - top > 180.0 and p.plat != null and absf(p.pos.y - start) < 15.0,
 			"saut de %d px puis retour au sol" % (start - top))
 
 
-func _test_arrow_kills() -> void:
-	var sim := _duel([Abilities.ARROW, 0, 1])
-	_press(sim, 1, 2, -0.03)
-	_run(sim, 30)
-	_check(sim.players[0].alive and not sim.players[1].alive, "la flèche tue la cible, pas le tireur")
+func _test_snapshot_round_trip() -> void:
+	var sim := _duel(Abilities.TESLA, Abilities.BEAM)
+	_use(sim, 1)
+	_run(sim, 80)
+	_place(sim, sim.players[0], Vector2(760, 700))
+	_use(sim, 1)
+	_run(sim, 30, {2: {"move": Vector2.ZERO, "aim": -1.5, "buttons": FIRE}})
+	sim._clone_player(sim.players[0])
+	var d := Snapshot.decode(Snapshot.encode(sim))
+	var same: bool = d["players"].size() == 3 and d["entities"].size() == 2 and d["platforms"].size() == 6
+	if same:
+		same = (d["players"][1]["pos"] as Vector2).distance_to(sim.players[1].pos) < 0.2
+		same = same and d["players"][0]["abilities"] == Array(sim.players[0].abilities)
+		same = same and d["players"][1]["act"] == Abilities.BEAM
+		same = same and (d["players"][1]["point"] as Vector2).distance_to(sim.players[1].point) < 0.2
+		same = same and d["players"][2]["owner"] == 1 and d["players"][2]["id"] == sim.players[2].id
+		same = same and d["entities"][0]["link"] == d["entities"][1]["id"] and d["entities"][1]["owner"] == 1
+		same = same and (d["entities"][1]["pos"] as Vector2).distance_to(sim.entities[1].pos) < 0.2
+	_check(same, "instantané encodé puis décodé à l'identique")
 
 
-func _test_dash_kills_and_rock_resists() -> void:
-	var sim := _duel([Abilities.DASH, 1, 2])
-	_press(sim, 1, 2, 0.0)
+func _test_modifiers() -> void:
+	for m in range(1, Sim.MODS.size()):
+		var sim := Sim.new()
+		sim.setup(0, [{"id": 1, "abilities": [1, 2, 3]}, {"id": 2, "abilities": [1, 2, 3]}], m)
+		_run(sim, 60 * 6)
+		var ok := true
+		match m:
+			Sim.Mod.GIANTS: ok = sim.players[0].scale > 1.5
+			Sim.Mod.MINIS: ok = sim.players[0].scale < 0.7
+			Sim.Mod.BOULDERS: ok = _count(sim, Sim.Kind.BOULDER) > 0
+			Sim.Mod.TIDE: ok = sim.water < Sim.WATER_START
+		_check(ok, "manche spéciale : " + str(Sim.MODS[m]["name"]))
+
+
+# --- Pouvoirs ----------------------------------------------------------------
+
+func _test_dash_and_rock() -> void:
+	var sim := _duel(Abilities.DASH)
+	_use(sim, 1)
 	_run(sim, 15)
-	_check(not sim.players[1].alive and sim.players[0].alive, "le dash tue")
-	sim = _duel([Abilities.DASH, 1, 2], [Abilities.ROCK, 1, 2])
-	_press(sim, 2, 2)
-	_press(sim, 1, 2, 0.0)
+	_check(not sim.players[1].alive and sim.players[0].alive and sim.kills.get(1, 0) == 1, "le dash tue et compte une élimination")
+	sim = _duel(Abilities.DASH, Abilities.ROCK)
+	_use(sim, 2)
+	_use(sim, 1)
 	_run(sim, 5)
 	_check(sim.players[1].alive, "le rocher résiste au dash")
 
 
+func _test_bow() -> void:
+	var sim := _duel(Abilities.BOW)
+	_use(sim, 1, -0.03, 20)
+	_run(sim, 30)
+	_check(sim.players[0].alive and not sim.players[1].alive, "la flèche tue la cible, pas le tireur")
+	sim = _duel(Abilities.BOW)
+	_use(sim, 1, -PI / 2, 20)
+	_run(sim, 40)
+	_check(_count(sim, Sim.Kind.ARROW) == 1 and sim.entities[0].plat != null, "la flèche se plante dans le décor")
+
+
+func _test_explosives() -> void:
+	var sim := _duel(Abilities.GRENADE)
+	_use(sim, 1, -0.5, 5)
+	_run(sim, 170)
+	_check(_count(sim, Sim.Kind.GRENADE) == 0 and not sim.players[1].alive, "la grenade explose et tue")
+	sim = _duel(Abilities.MISSILE)
+	_place(sim, sim.players[0], Vector2(730, 700))
+	_run(sim, 25, {1: {"move": Vector2.ZERO, "aim": -PI / 2, "buttons": FIRE}})
+	var m := sim.entities[0]
+	_run(sim, 25, {1: {"move": Vector2.ZERO, "aim": PI, "buttons": FIRE}})
+	_check(m.vel.x < -300.0, "le missile se pilote")
+	sim = _duel(Abilities.MINE)
+	_use(sim, 1, -1.2)
+	_run(sim, 130)
+	var waiting := _count(sim, Sim.Kind.MINE) == 1 and sim.alive_players().size() == 2
+	sim.players[1].pos = sim.entities[0].pos + Vector2(80, -20)
+	sim.players[1].plat = null
+	_run(sim, 90)
+	_check(waiting and _count(sim, Sim.Kind.MINE) == 0 and sim.alive_players().size() < 2, "la mine s'arme, poursuit et explose")
+
+
+func _test_smoke_chain() -> void:
+	var sim := _duel(Abilities.SMOKE)
+	_use(sim, 1, 0.2, 10)
+	_run(sim, 60)
+	var clouds := _count(sim, Sim.Kind.CLOUD)
+	sim._explode(sim.entities[0].pos, 30.0, 1, Abilities.GRENADE)
+	_run(sim, 90)
+	_check(clouds == 9 and _count(sim, Sim.Kind.CLOUD) == 0, "la fumée s'embrase en chaîne")
+
+
+func _test_engine_and_push() -> void:
+	var sim := _duel(Abilities.ENGINE)
+	var pl := sim.players[0].plat
+	var before := pl.home
+	_use(sim, 1)
+	_run(sim, 340)
+	_check(pl.home.y > before.y + 50.0 and _count(sim, Sim.Kind.ENGINE) == 0, "le moteur déplace la plateforme puis s'éteint")
+	sim = _duel(Abilities.PUSH)
+	pl = sim.players[0].plat
+	before = pl.home
+	_use(sim, 1, 0.0, 60, Vector2.UP)
+	_check(pl.home.y < before.y - 200.0, "la poussée soulève la plateforme")
+
+
+func _test_blink_gun() -> void:
+	var sim := _duel(Abilities.BLINK_GUN)
+	_use(sim, 1, 0.0, 5)
+	var gone := sim.players[1].gone_t > 0.0
+	_run(sim, 80)
+	_check(gone and sim.players[1].gone_t <= 0.0 and sim.players[1].alive and sim.players[0].cooldowns[0] > 3.0, "l'éclipse retire puis rend un joueur")
+	sim = _duel(Abilities.BLINK_GUN)
+	var pl := sim.players[0].plat
+	_use(sim, 1, PI / 2, 5)
+	_run(sim, 70)
+	gone = not pl.solid()
+	_run(sim, 260)
+	_check(gone and pl.solid(), "l'éclipse retire puis rend une plateforme")
+
+
+func _test_resize() -> void:
+	var sim := _duel(Abilities.GROWTH)
+	_use(sim, 1, 0.0, 5)
+	_run(sim, 40)
+	_check(sim.players[1].scale > 1.4, "agrandir")
+	sim = _duel(Abilities.SHRINK)
+	_use(sim, 1, 0.0, 5)
+	_run(sim, 40)
+	_check(sim.players[1].scale < 0.7, "rétrécir")
+
+
+func _test_spike() -> void:
+	var sim := _duel(Abilities.SPIKE)
+	_place(sim, sim.players[1], Vector2(940, 700))
+	_use(sim, 1, 0.0)
+	_run(sim, 40)
+	_check(sim.players[0].alive and not sim.players[1].alive, "la pique tue devant soi")
+	sim = _duel(Abilities.SPIKE)
+	_use(sim, 1, PI / 2)
+	_check(sim.entities[0].pos.y > sim.players[0].plat.pos.y, "la pique sort de l'autre côté")
+
+
+func _test_time_stop() -> void:
+	var sim := _duel(Abilities.TIME_STOP, Abilities.BOW)
+	_use(sim, 1, 0.0, 200)
+	_check(sim.freeze_t <= 0.0 and sim.players[0].cooldowns[0] == 0.0, "lâcher annule l'arrêt du temps")
+	_run(sim, 545, {1: {"move": Vector2.ZERO, "aim": 0.0, "buttons": FIRE}})
+	var frozen := sim.freeze_t > 0.0
+	var mine := sim.players[0].pos
+	var theirs := sim.players[1].pos
+	_run(sim, 30, {1: {"move": Vector2.LEFT, "aim": 0.0, "buttons": 0}, 2: {"move": Vector2.LEFT, "aim": 0.0, "buttons": 0}})
+	_check(frozen and sim.players[0].pos.distance_to(mine) > 100.0 and sim.players[1].pos == theirs, "le temps s'arrête sauf pour son auteur")
+	_run(sim, 700)
+	_check(sim.freeze_t <= 0.0, "le temps reprend")
+
+
+func _test_platform() -> void:
+	var sim := _duel(Abilities.PLATFORM)
+	var before := sim.platforms.size()
+	_use(sim, 1, 0.0, 90)
+	_check(sim.platforms.size() == before + 1 and sim.platforms[-1].half > 80.0 and sim.players[0].alive, "devenir plateforme en laisse une")
+
+
 func _test_revive() -> void:
-	var sim := _duel([Abilities.REVIVE, 1, 2])
-	_press(sim, 1, 2)
+	var sim := _duel(Abilities.REVIVE)
+	_use(sim, 1)
 	var p := sim.players[0]
 	var totem := p.pos
 	p.plat = null
@@ -135,25 +331,125 @@ func _test_revive() -> void:
 	_check(not p.alive, "le totem ne sert qu'une fois")
 
 
+func _test_roll_and_meteor() -> void:
+	var sim := _duel(Abilities.ROLL)
+	_place(sim, sim.players[0], Vector2(740, 700))
+	_run(sim, 5)
+	sim.players[1].shield_t = 0.0
+	# Élan pris vers la gauche puis demi-tour : on finit par rattraper la cible.
+	_use(sim, 1, 0.0, 62, Vector2.RIGHT)
+	_run(sim, 110)
+	_check(not sim.players[1].alive, "la roulade écrase")
+	sim = _duel(Abilities.METEOR)
+	_place(sim, sim.players[1], Vector2(930, 700))
+	_use(sim, 1, PI / 2, 25)
+	_run(sim, 40)
+	_check(sim.players[0].alive and sim.players[0].plat != null and not sim.players[1].alive, "le météore atterrit et son onde tue")
+
+
+func _test_black_holes() -> void:
+	var sim := _duel(Abilities.BLACK_HOLE)
+	for i in 2:
+		var h := sim._add_entity(Sim.Kind.HOLE, 1, Vector2(900 + i * 60, 120), 26.0)
+		h.mass = 15.0
+	_run(sim, 90)
+	_check(_count(sim, Sim.Kind.HOLE) == 1 and sim.entities[0].mass >= 30.0, "les trous noirs fusionnent")
+
+
+func _test_throw_and_magnet() -> void:
+	var sim := _duel(Abilities.THROW)
+	_use(sim, 1, 0.0, 50)
+	_run(sim, 25)
+	_check(not sim.players[1].alive and sim.players[0].alive, "le bloc lancé tue")
+	sim = _duel(Abilities.MAGNET)
+	var g := sim._add_entity(Sim.Kind.BOULDER, 2, Vector2(860, 690) + Vector2(0, -160), 20.0)
+	_run(sim, 60, {1: {"move": Vector2.ZERO, "aim": -PI / 2, "buttons": FIRE}})
+	var caught := g.holder == sim.players[0]
+	_run(sim, 2, {1: {"move": Vector2.ZERO, "aim": 0.0, "buttons": FIRE}})
+	_use(sim, 1, 0.0, 1)
+	_check(caught and g.holder == null and g.owner == 1 and g.vel.x > 800.0, "l'aimant attrape puis relance")
+
+
+func _test_tesla() -> void:
+	var sim := _duel(Abilities.TESLA)
+	_place(sim, sim.players[0], Vector2(960, 700))
+	_use(sim, 1)
+	_run(sim, 70)
+	_place(sim, sim.players[0], Vector2(1160, 700))
+	_use(sim, 1)
+	sim.players[0].pos = Vector2(300, 100)
+	sim.players[0].plat = null
+	_run(sim, 40)
+	_check(not sim.players[1].alive, "l'éclair entre deux bobines tue")
+
+
+func _test_teleport() -> void:
+	var sim := _duel(Abilities.TELEPORT)
+	var p := sim.players[0]
+	_use(sim, 1)
+	var marker := p.pos
+	_run(sim, 5)
+	_place(sim, p, Vector2(380, 590))
+	_use(sim, 1)
+	_check(p.pos.distance_to(marker) < 40.0 and p.cooldowns[0] > 2.5, "la balise ramène à son point")
+
+
+func _test_drill() -> void:
+	var sim := _duel(Abilities.DRILL)
+	var p := sim.players[0]
+	var pl := p.plat
+	var inside := false
+	for i in 40:
+		sim.step({1: {"move": Vector2.ZERO, "aim": PI / 2, "buttons": FIRE}})
+		inside = inside or pl.distance(p.pos) < -10.0
+	_check(inside and p.pos.y > pl.pos.y, "la foreuse traverse la plateforme")
+
+
+func _test_grapple() -> void:
+	var sim := _duel(Abilities.GRAPPLE)
+	var p := sim.players[0]
+	var start := p.pos
+	_run(sim, 60, {1: {"move": Vector2.ZERO, "aim": -PI / 2, "buttons": FIRE}})
+	_check(p.pos.y < start.y - 150.0, "le grappin hisse vers le haut")
+	_run(sim, 60)
+	_check(p.hook == null and p.cooldowns[0] > 0.0, "le grappin se décroche au sol et se recharge")
+
+
+func _test_beam() -> void:
+	var sim := _duel(Abilities.BEAM)
+	_use(sim, 1, 0.0, 30)
+	_check(not sim.players[1].alive and sim.players[0].alive, "le rayon tue")
+
+
+func _test_duplicator() -> void:
+	var sim := _duel(Abilities.DUPLICATOR)
+	_use(sim, 1, 0.0, 5)
+	_run(sim, 30)
+	_check(sim.players.size() == 3 and sim.alive_players().size() == 2, "un clone apparaît sans compter comme joueur")
+	sim.kill(sim.players[1], 1, 0, true)
+	_run(sim, 1)
+	_check(sim.players.size() == 2, "le clone meurt avec l'original")
+	sim = _duel(Abilities.DUPLICATOR)
+	var before := sim.platforms.size()
+	_use(sim, 1, PI / 2, 5)
+	_check(sim.platforms.size() == before + 1, "une plateforme se copie")
+	var g := sim._add_entity(Sim.Kind.GRENADE, 1, Vector2(900, 200), 11.0)
+	sim._copy_entity(g)
+	_check(_count(sim, Sim.Kind.GRENADE) == 4, "une grenade se copie en trois")
+
+
 func _test_every_ability_runs() -> void:
-	for a in Abilities.LIST.size():
-		var sim := _duel([a, (a + 1) % 14, (a + 2) % 14])
-		_press(sim, 1, 2, -0.6)
-		_check(sim.players[0].cooldowns[0] > 0.0, "utilisation : " + str(Abilities.LIST[a]["name"]))
+	for a in range(1, Abilities.LIST.size()):
+		var sim := _duel(a)
+		var used := false
+		for i in 25:
+			sim.step({1: {"move": Vector2.ZERO, "aim": -0.6, "buttons": FIRE}})
+			used = used or sim.players[0].cooldowns[0] > 0.0 or not sim.entities.is_empty()
+		_check(used, "utilisation : " + str(Abilities.LIST[a]["name"]))
 		_run(sim, 400)
 
 
-func _test_snapshot_round_trip() -> void:
-	var sim := _duel([Abilities.GRENADE, Abilities.PLATFORM, 2])
-	_press(sim, 1, 2 | 4, -1.0)
-	var bytes := Snapshot.encode(sim)
-	var d := Snapshot.decode(bytes)
-	var same: bool = d["players"].size() == 2 and d["entities"].size() == 1 and d["platforms"].size() == 7
-	same = same and (d["players"][1]["pos"] as Vector2).distance_to(sim.players[1].pos) < 0.2
-	same = same and d["players"][0]["abilities"] == [Abilities.GRENADE, Abilities.PLATFORM, 2]
-	same = same and (d["entities"][0]["pos"] as Vector2).distance_to(sim.entities[0].pos) < 0.2
-	_check(same, "instantané encodé puis décodé à l'identique")
-
+# --- Bots --------------------------------------------------------------------
 
 ## Manches complètes à 12 bots : elles doivent se terminer et rester légères.
 func _test_bot_matches() -> void:
@@ -161,27 +457,38 @@ func _test_bot_matches() -> void:
 	var ticks := 0
 	var longest := 0.0
 	var finished := 0
+	var total := Maps.LIST.size() * 2
+	var used := {}
 	var started := Time.get_ticks_usec()
-	for m in 18:
+	for m in total:
 		var sim := Sim.new()
 		var bots := {}
 		var roster := []
 		for i in 12:
 			roster.append({"id": i + 1, "abilities": Abilities.random_set()})
 			bots[i + 1] = Bot.new()
-		sim.setup(m % Maps.LIST.size(), roster)
-		while sim.alive_players().size() > 1 and sim.time < 120.0:
+		sim.setup(m % Maps.LIST.size(), roster, m % Sim.MODS.size())
+		var steps := 0
+		while sim.alive_players().size() > 1 and steps < 60 * 150:
 			var inputs := {}
 			for p in sim.alive_players():
 				inputs[p.id] = bots[p.id].think(sim, p)
 			sim.step(inputs)
+			for e: Array in sim.events:
+				if e[0] == "kill":
+					used[e[2][2]] = used.get(e[2][2], 0) + 1
 			sim.events.clear()
 			worst_bytes = maxi(worst_bytes, Snapshot.encode(sim).size())
 			ticks += 1
-		longest = maxf(longest, sim.time)
+			steps += 1
+		longest = maxf(longest, steps / 60.0)
 		if sim.alive_players().size() <= 1:
 			finished += 1
 	var ms := (Time.get_ticks_usec() - started) / 1000.0 / ticks
-	_check(finished == 18, "18 manches de bots terminées (la plus longue : %.0f s)" % longest)
+	_check(finished == total, "%d manches de bots terminées (la plus longue : %.0f s)" % [total, longest])
 	_check(ms < 8.0, "%.2f ms par tick à 12 joueurs (budget 16,6)" % ms)
-	_check(worst_bytes < 1392, "plus gros instantané : %d octets (un seul paquet UDP)" % worst_bytes)
+	_check(worst_bytes < 2600, "plus gros instantané : %d octets" % worst_bytes)
+	var causes := []
+	for c: int in used:
+		causes.append("%s %d" % [Abilities.LIST[c]["name"] if c >= 0 else "Eau", used[c]])
+	print("       causes : " + ", ".join(causes))

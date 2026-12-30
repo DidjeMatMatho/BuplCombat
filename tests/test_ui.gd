@@ -1,0 +1,87 @@
+extends SceneTree
+## Parcourt les menus, les options et une manche. Les vrais réglages ne sont pas touchés.
+##   godot --headless --path . --script res://tests/test_ui.gd
+
+var ok := true
+
+
+func check(what: String, cond: bool) -> void:
+	print(("  ok    " if cond else "  ECHEC ") + what)
+	ok = ok and cond
+
+
+func key(code: Key, down := true) -> void:
+	var e := InputEventKey.new()
+	e.physical_keycode = code
+	e.keycode = code
+	e.pressed = down
+	Input.parse_input_event(e)
+
+
+func _initialize() -> void: _go.call_deferred()
+
+
+func _go() -> void:
+	var st := root.get_node("Settings")
+	st.persistent = false
+	st.reset_binds()
+	var net := root.get_node("Net")
+	var main = load("res://main.tscn").instantiate()
+	root.add_child(main)
+	await process_frame
+	var o = main._options
+	main._open_options(main._menu)
+	check("options ouvertes depuis le menu", o.visible and not main._menu.visible)
+	o._show_page(2)
+	o._listen("jump", false)
+	key(KEY_K); await process_frame; await process_frame
+	check("saut réassigné sur K (%s)" % st.bind_name("jump", false), st.bind_name("jump", false) == "K")
+	key(KEY_K, false)
+	key(KEY_SPACE)
+	await process_frame; await process_frame
+	check("l'ancienne touche ne saute plus", not Input.is_action_pressed("jump"))
+	key(KEY_SPACE, false)
+	await create_timer(0.3).timeout
+	o._listen("jump", false)
+	key(KEY_ESCAPE); await process_frame; await process_frame
+	check("Échap annule l'écoute sans fermer", o.visible and st.bind_name("jump", false) == "K")
+	key(KEY_ESCAPE, false)
+	st.reset_binds()
+	check("retour aux touches par défaut", st.bind_name("jump", false) == "Espace")
+	st.set_value("master", 0.5); st.set_value("music", 0.0)
+	check("volumes appliqués", absf(AudioServer.get_bus_volume_linear(0) - pow(0.5, 1.5)) < 0.02 and (AudioServer.is_bus_mute(AudioServer.get_bus_index("Musique")) or AudioServer.get_bus_volume_linear(AudioServer.get_bus_index("Musique")) < 0.01))
+	st.set_value("fps", 60)
+	check("limite d'images appliquée", Engine.max_fps == 60)
+	key(KEY_ESCAPE); await process_frame; await process_frame
+	key(KEY_ESCAPE, false)
+	check("Échap ferme et rend le menu", not o.visible and main._menu.visible)
+	main._host()
+	net.add_bot()
+	await process_frame
+	main._open_options(main._lobby)
+	net.start_match()
+	await process_frame
+	check("le match qui démarre ferme les options", not o.visible and not main._lobby.visible and not main._menu.visible)
+	main._pause.show(); main._open_options(main._pause); o._close()
+	check("fermer les options en jeu rend la pause", main._pause.visible)
+	main._pause.hide()
+	for i in 135: await physics_frame
+	key(KEY_1); for i in 8: await physics_frame
+	check("émote visible", not main._view._bubbles.is_empty())
+	key(KEY_1, false)
+	net._sim.players[1].alive = false
+	for i in 200: await physics_frame
+	check("fin de manche : scores affichés", main._lobby.visible)
+	main._lobby.leave_pressed.emit(); await process_frame
+	check("quitter revient au menu", main._menu.visible and not main._lobby.visible)
+	st.file = "user://test_settings.cfg"
+	st.persistent = true
+	st.set_value("quality", 1)
+	st.save()
+	st.persistent = false
+	st.set_value("quality", 2)
+	st._load()
+	check("réglages relus après fermeture", st.get_value("quality") == 1)
+	DirAccess.remove_absolute("user://test_settings.cfg")
+	print("TOUT PASSE" if ok else "ECHEC")
+	quit(0 if ok else 1)

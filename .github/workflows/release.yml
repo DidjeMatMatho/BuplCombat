@@ -1,0 +1,123 @@
+# Publier une version : git tag v1.0.0 puis git push origin v1.0.0
+# Lancé à la main (onglet Actions), teste et construit sans rien publier.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_URL: https://github.com/godotengine/godot/releases/download/4.8-stable
+  # Sommes officielles (SHA512-SUMS.txt). À changer avec la version de Godot.
+  LINUX_SHA: 3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b
+  WINDOWS_SHA: 77434f7784af1cdec189904028a8ba1fe491c101d95eed480f9fe09d960eb33c06bd1115b03f5ad70a644315973b869296eb1cc9b8be45940b0acce4a0dd9b7a
+  TEMPLATES_SHA: 1a9f118018565249d83751c9278940b08c1c00bf5c02951a55741a122cefed497fe7178832ec3818b3887f7adab03b0e4f07b0526080325292d2a08679f7e307
+
+jobs:
+  test-sim:
+    name: Tests de simulation et d'interface
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Installer Godot
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/godot.zip" "$GODOT_URL/Godot_v4.8-stable_linux.x86_64.zip"
+          echo "$LINUX_SHA  $RUNNER_TEMP/godot.zip" | sha512sum -c -
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          mv "$RUNNER_TEMP/godot/Godot_v4.8-stable_linux.x86_64" "$RUNNER_TEMP/godot/godot"
+      - run: '"$RUNNER_TEMP/godot/godot" --headless --path . --import'
+      - run: '"$RUNNER_TEMP/godot/godot" --headless --path . --script res://tests/test_sim.gd'
+      - run: '"$RUNNER_TEMP/godot/godot" --headless --path . --script res://tests/test_ui.gd'
+
+  test-lan:
+    name: Test LAN
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Installer Godot
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o godot.zip "$GODOT_URL/Godot_v4.8-stable_win64.exe.zip"
+          echo "$WINDOWS_SHA  godot.zip" | sha512sum -c -
+          unzip -q godot.zip -d godot_bin
+          touch godot_bin/.gdignore
+      - name: Importer le projet
+        shell: bash
+        run: ./godot_bin/Godot_v4.8-stable_win64_console.exe --headless --path . --import
+      - name: Jouer une manche à 4 processus
+        shell: powershell
+        run: .\tests\run_lan_test.ps1 -Godot "$PWD\godot_bin\Godot_v4.8-stable_win64_console.exe" -Clients 3
+
+  build:
+    name: Builds Windows et Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Installer Godot
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/godot.zip" "$GODOT_URL/Godot_v4.8-stable_linux.x86_64.zip"
+          echo "$LINUX_SHA  $RUNNER_TEMP/godot.zip" | sha512sum -c -
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP/godot"
+          mv "$RUNNER_TEMP/godot/Godot_v4.8-stable_linux.x86_64" "$RUNNER_TEMP/godot/godot"
+      - id: templates
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/godot/export_templates/4.8.stable
+          key: godot-templates-${{ env.TEMPLATES_SHA }}
+      - name: Installer les modèles d'export
+        if: steps.templates.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/templates.tpz" "$GODOT_URL/Godot_v4.8-stable_export_templates.tpz"
+          echo "$TEMPLATES_SHA  $RUNNER_TEMP/templates.tpz" | sha512sum -c -
+          dest="$HOME/.local/share/godot/export_templates/4.8.stable"
+          mkdir -p "$dest"
+          unzip -qj "$RUNNER_TEMP/templates.tpz" 'templates/version.txt' 'templates/windows_*x86_64*' 'templates/linux_*x86_64' -d "$dest"
+      - name: Exporter
+        run: |
+          godot="$RUNNER_TEMP/godot/godot"
+          mkdir -p build dist
+          "$godot" --headless --path . --import
+          "$godot" --headless --path . --export-release Windows build/BuplCombat.exe
+          "$godot" --headless --path . --export-release Linux build/BuplCombat.x86_64
+          test -s build/BuplCombat.exe
+          test -s build/BuplCombat.x86_64
+      - name: Lancer le build Linux avec des bots
+        run: |
+          set -o pipefail
+          chmod +x build/BuplCombat.x86_64
+          timeout 60 ./build/BuplCombat.x86_64 --headless --quit-after 300 -- --host --bots=3 --start 2>&1 | tee run.log
+          ! grep -E 'ERROR' run.log
+      - name: Préparer les archives
+        run: |
+          zip -j dist/BuplCombat-windows.zip build/BuplCombat.exe
+          tar czf dist/BuplCombat-linux.tar.gz -C build BuplCombat.x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: builds
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publier la release
+    if: github.ref_type == 'tag'
+    needs: [test-sim, test-lan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: builds
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "Bupl Combat $TAG" --generate-notes

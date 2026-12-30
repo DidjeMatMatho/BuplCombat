@@ -7,11 +7,13 @@ const Sim = preload("res://game/sim.gd")
 
 const ALIVE := 1
 const GROUNDED := 2
-const ROCK := 4
-const DASH := 8
-const INVISIBLE := 16
-const SHIELD := 32
-const WALKING := 64
+const INVISIBLE := 4
+const SHIELD := 8
+const WALKING := 16
+const GONE := 32
+const PHASE := 64               ## Seconde étape d'un pouvoir (rayon allumé, plongée…).
+const ROPED := 128
+const NOBODY := 255
 
 
 static func encode(sim: Sim) -> PackedByteArray:
@@ -19,9 +21,16 @@ static func encode(sim: Sim) -> PackedByteArray:
 	b.put_float(sim.time)
 	b.put_float(sim.water)
 	b.put_u8(sim.map_index)
+	b.put_u8(sim.mod)
+	b.put_u8(clampi(ceili(sim.freeze_t * 20.0), 0, 255))
+	b.put_32(sim.freeze_owner)
+	var index := {}
 	b.put_u8(sim.players.size())
 	for p in sim.players:
+		if not p.is_clone():
+			index[p.id] = index.size()
 		b.put_32(p.id)
+		b.put_32(p.owner_id)
 		_put_pos(b, p.pos)
 		_put_angle(b, p.normal.angle())
 		_put_angle(b, p.aim)
@@ -29,15 +38,24 @@ static func encode(sim: Sim) -> PackedByteArray:
 		var flags := 0
 		if p.alive: flags |= ALIVE
 		if p.plat: flags |= GROUNDED
-		if p.rock_t > 0.0: flags |= ROCK
-		if p.dash_t > 0.0: flags |= DASH
 		if p.invisible_t > 0.0: flags |= INVISIBLE
 		if p.shield_t > 0.0: flags |= SHIELD
 		if p.plat and p.walk_sign != 0.0: flags |= WALKING
+		if p.gone_t > 0.0: flags |= GONE
+		if p.phase == 1: flags |= PHASE
+		if p.hook: flags |= ROPED
 		b.put_u8(flags)
+		b.put_u8(p.act + 1)
+		b.put_u8(clampi(roundi(p.charge * 255.0), 0, 255))
+		if p.act == Abilities.BEAM:
+			_put_pos(b, p.point)
+		elif p.hook:
+			_put_pos(b, p.hook.pos)
+		if p.is_clone():
+			continue
 		for i in Abilities.SLOTS:
 			b.put_u8(p.abilities[i])
-			b.put_u8(ceili(p.cooldowns[i] / float(Abilities.LIST[p.abilities[i]]["cd"]) * 255.0))
+			b.put_u8(clampi(ceili(p.cooldowns[i] / float(Abilities.LIST[p.abilities[i]]["cd"]) * 255.0), 0, 255))
 	b.put_u8(sim.platforms.size())
 	for pl in sim.platforms:
 		b.put_u16(pl.id & 0xffff)
@@ -45,48 +63,68 @@ static func encode(sim: Sim) -> PackedByteArray:
 		_put_angle(b, pl.angle)
 		b.put_u16(roundi(pl.half * pl.scale * 8.0))
 		b.put_u16(roundi(pl.rad() * 8.0))
-		b.put_u8(255 if pl.life == INF else clampi(roundi(pl.life * 20.0), 0, 254))
+		b.put_u8((1 if pl.made_by != 0 else 0) | (2 if pl.shake_t > 0.0 else 0) | (4 if pl.gone_t > 0.0 else 0))
 	var count := mini(sim.entities.size(), 255)
 	b.put_u8(count)
 	for i in count:
 		var e := sim.entities[i]
 		b.put_u16(e.id & 0xffff)
-		b.put_u8(e.kind)
-		b.put_32(e.owner)
+		b.put_u8(e.kind | (64 if e.phase == 1 else 0) | (128 if e.gone_t > 0.0 else 0))
+		b.put_u8(index.get(e.owner, NOBODY))
 		_put_pos(b, e.pos)
-		_put_angle(b, e.vel.angle())
-		b.put_u8(roundi(e.radius))
+		b.put_u8(roundi(wrapf(e.vel.angle(), 0.0, TAU) / TAU * 255.0))
+		b.put_u8(clampi(roundi(e.radius), 0, 255))
 		b.put_u8(clampi(roundi(e.age * 30.0), 0, 255))
+		if e.kind == Sim.Kind.COIL:
+			b.put_u16(e.link & 0xffff)
 	return b.data_array
 
 
 static func decode(bytes: PackedByteArray) -> Dictionary:
 	var b := StreamPeerBuffer.new()
 	b.data_array = bytes
-	var out := {"time": b.get_float(), "water": b.get_float(), "map": b.get_u8()}
+	var out := {
+		"time": b.get_float(), "water": b.get_float(), "map": b.get_u8(), "mod": b.get_u8(),
+		"freeze": b.get_u8() / 20.0, "freeze_owner": b.get_32(),
+	}
 	var players: Array[Dictionary] = []
+	var ids: Array[int] = []
 	for _i in b.get_u8():
 		var p := {
-			"id": b.get_32(), "pos": _get_pos(b), "normal": _get_angle(b),
+			"id": b.get_32(), "owner": b.get_32(), "pos": _get_pos(b), "normal": _get_angle(b),
 			"aim": _get_angle(b), "scale": b.get_u8() / 80.0, "flags": b.get_u8(),
+			"act": b.get_u8() - 1, "charge": b.get_u8() / 255.0, "point": Vector2.ZERO,
 			"abilities": [], "cooldowns": [],
 		}
-		for _s in Abilities.SLOTS:
-			p["abilities"].append(b.get_u8())
-			p["cooldowns"].append(b.get_u8() / 255.0)
+		if p["act"] == Abilities.BEAM or p["flags"] & ROPED:
+			p["point"] = _get_pos(b)
+		if p["id"] == p["owner"]:
+			ids.append(p["id"])
+			for _s in Abilities.SLOTS:
+				p["abilities"].append(b.get_u8())
+				p["cooldowns"].append(b.get_u8() / 255.0)
 		players.append(p)
 	var platforms: Array[Dictionary] = []
 	for _i in b.get_u8():
 		platforms.append({
 			"id": b.get_u16(), "pos": _get_pos(b), "angle": _get_angle(b),
-			"half": b.get_u16() / 8.0, "radius": b.get_u16() / 8.0, "life": b.get_u8(),
+			"half": b.get_u16() / 8.0, "radius": b.get_u16() / 8.0, "flags": b.get_u8(),
 		})
 	var entities: Array[Dictionary] = []
 	for _i in b.get_u8():
-		entities.append({
-			"id": b.get_u16(), "kind": b.get_u8(), "owner": b.get_32(), "pos": _get_pos(b),
-			"angle": _get_angle(b), "radius": float(b.get_u8()), "age": b.get_u8() / 30.0,
-		})
+		var e := {"id": b.get_u16()}
+		var kind := b.get_u8()
+		e["kind"] = kind & 63
+		e["phase"] = 1 if kind & 64 else 0
+		e["gone"] = kind & 128 != 0
+		var owner := b.get_u8()
+		e["owner"] = ids[owner] if owner < ids.size() else 0
+		e["pos"] = _get_pos(b)
+		e["angle"] = b.get_u8() / 255.0 * TAU
+		e["radius"] = float(b.get_u8())
+		e["age"] = b.get_u8() / 30.0
+		e["link"] = b.get_u16() if e["kind"] == Sim.Kind.COIL else 0
+		entities.append(e)
 	out["players"] = players
 	out["platforms"] = platforms
 	out["entities"] = entities

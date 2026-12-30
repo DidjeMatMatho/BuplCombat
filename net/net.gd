@@ -11,31 +11,41 @@ signal session_ended(reason: String)
 const Abilities = preload("res://game/abilities.gd")
 const Bot = preload("res://game/bot.gd")
 const Discovery = preload("res://net/lan_discovery.gd")
+const Hats = preload("res://ui/hats.gd")
 const Maps = preload("res://game/maps.gd")
 const Sim = preload("res://game/sim.gd")
 const Snapshot = preload("res://game/snapshot.gd")
 
 const PORT := 42420
-const VERSION := 1              ## À augmenter dès que le protocole ou les règles changent.
+const VERSION := 2              ## À augmenter dès que le protocole ou les règles changent.
 const MAX_PLAYERS := 12
 const INTERMISSION := 10.0
-const END_DELAY := 1.3          ## Laisse voir la dernière mort (et les égalités).
+const END_DELAY := 2.2          ## Laisse voir la dernière mort (et les égalités).
+
+const BOT_NAMES: Array[String] = [
+	"Gluon", "Splotch", "Bavouille", "Gloubi", "Flaquinou", "Mollo", "Viscosine", "Ploc",
+	"Gélatine", "Blobert", "Slurpy", "Patouille", "Gommette",
+]
 
 const COLORS: Array[Color] = [
-	Color("ef476f"), Color("3a86ff"), Color("06d6a0"), Color("ffd166"),
-	Color("9b5de5"), Color("ff8c42"), Color("00bbf9"), Color("f15bb5"),
-	Color("8ac926"), Color("f8f9fa"), Color("a47148"), Color("5c677d"),
+	Color("d2453b"), Color("3565b5"), Color("36967c"), Color("ecb935"),
+	Color("8661a8"), Color("e57d36"), Color("83c5d6"), Color("eda0b4"),
+	Color("93ad3e"), Color("f2ede0"), Color("94613f"), Color("565a66"),
 ]
 
 enum Phase { NONE, LOBBY, PLAYING, INTERMISSION }
 
 var discovery: Discovery
-var players := {}               ## id -> {"name", "color", "abilities", "score", "bot"}
+var players := {}               ## id -> {"name", "color", "hat", "abilities", "score", "kills", "deaths", "bot"}
 var phase := Phase.NONE
-var phase_info := {}            ## "round", "winner", "champion", "target", "ends_in"
+var phase_info := {}            ## "round", "mod", "winner", "champion", "target", "ends_in"
 var my_name := "Joueur"
 var my_abilities: Array[int] = Abilities.DEFAULT.duplicate()
+var my_hat := 0
+var my_color := -1              ## Couleur souhaitée, -1 : la première libre.
 var target_score := 5
+var chaos := 1                  ## Manches spéciales : 0 jamais, 1 parfois, 2 toujours.
+var bot_level := 1
 
 # Réservé à l'hôte
 var _sim: Sim = null
@@ -45,6 +55,8 @@ var _next_bot := -1
 var _round := 0
 var _timer := 0.0
 var _last_map := -1
+var _last_mod := 0
+var _slow := 0                  ## Ralenti sur la dernière mort.
 
 
 func _ready() -> void:
@@ -54,7 +66,7 @@ func _ready() -> void:
 	(multiplayer as SceneMultiplayer).server_relay = false
 	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
 	multiplayer.connected_to_server.connect(func() -> void:
-		_register.rpc_id(1, VERSION, my_name, my_abilities))
+		_register.rpc_id(1, VERSION, my_name, my_abilities, [my_hat, my_color]))
 	multiplayer.connection_failed.connect(leave.bind("Connexion impossible. Vérifie l'adresse et le pare-feu de l'hôte."))
 	multiplayer.server_disconnected.connect(leave.bind("L'hôte a fermé la partie."))
 
@@ -78,7 +90,7 @@ func host() -> String:
 		"name": players[1]["name"], "players": players.size(),
 		"max": MAX_PLAYERS, "version": VERSION,
 	})
-	_add_player(1, my_name, my_abilities, false)
+	_add_player(1, my_name, my_abilities, false, [my_hat, my_color])
 	_set_phase(Phase.LOBBY, {})
 	return ""
 
@@ -106,7 +118,7 @@ func leave(reason := "") -> void:
 
 
 @rpc("any_peer", "call_remote", "reliable")
-func _register(version: int, player_name: String, abilities: Array) -> void:
+func _register(version: int, player_name: String, abilities: Array, look: Array = []) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
@@ -120,7 +132,7 @@ func _register(version: int, player_name: String, abilities: Array) -> void:
 	if refusal:
 		_refused.rpc_id(id, refusal)
 		return
-	_add_player(id, player_name, abilities, false)
+	_add_player(id, player_name, abilities, false, look)
 	_sync_phase.rpc_id(id, phase, phase_info)
 
 
@@ -137,14 +149,12 @@ func _on_peer_disconnected(id: int) -> void:
 
 # --- Joueurs -----------------------------------------------------------------
 
-func _add_player(id: int, player_name: String, abilities: Array, bot: bool) -> void:
-	var used := players.values().map(func(p: Dictionary) -> int: return p["color"])
-	var color := 0
-	while used.has(color):
-		color += 1
+func _add_player(id: int, player_name: String, abilities: Array, bot: bool, look: Array) -> void:
+	var color := _free_color(id, look[1] if look.size() == 2 and look[1] is int else -1)
 	var clean := player_name.strip_edges().strip_escapes().left(14)
 	players[id] = {
 		"name": clean if clean else "Joueur", "color": color,
+		"hat": _valid_hat(look[0] if look.size() == 2 else 0), "kills": 0, "deaths": 0,
 		"abilities": Abilities.sanitize(abilities), "score": 0, "bot": bot,
 	}
 	_broadcast_players()
@@ -164,7 +174,7 @@ func _remove_player(id: int) -> void:
 func add_bot() -> void:
 	if is_host() and players.size() < MAX_PLAYERS:
 		_bots[_next_bot] = Bot.new()
-		_add_player(_next_bot, "Bot %d" % -_next_bot, Abilities.random_set(), true)
+		_add_player(_next_bot, BOT_NAMES[-_next_bot % BOT_NAMES.size()], Abilities.random_set(), true, [randi_range(0, Hats.LIST.size() - 1), -1])
 		_next_bot -= 1
 
 
@@ -213,6 +223,8 @@ func start_match() -> void:
 		return
 	for p: Dictionary in players.values():
 		p["score"] = 0
+		p["kills"] = 0
+		p["deaths"] = 0
 	_round = 0
 	_broadcast_players()
 	_start_round()
@@ -235,9 +247,16 @@ func _start_round() -> void:
 		roster.append({"id": id, "abilities": players[id]["abilities"]})
 	_inputs.clear()
 	_sim = Sim.new()
-	_sim.setup(_last_map, roster)
+	var mod := 0
+	if chaos == 2 or (chaos == 1 and _round > 1 and randf() < 0.35):
+		var mods := range(1, Sim.MODS.size())
+		mods.erase(_last_mod)
+		mod = mods.pick_random()
+		_last_mod = mod
+	_sim.setup(_last_map, roster, mod)
+	_slow = 0
 	_timer = END_DELAY
-	_set_phase(Phase.PLAYING, {"round": _round, "target": target_score})
+	_set_phase(Phase.PLAYING, {"round": _round, "target": target_score, "map": _last_map, "mod": mod})
 
 
 func _physics_process(delta: float) -> void:
@@ -256,7 +275,19 @@ func _physics_process(delta: float) -> void:
 
 
 func _tick_round(delta: float) -> void:
+	# Une image sur trois une fois la manche jouée : ralenti sur la dernière mort.
+	var survivors_needed := 1 if players_at_start() > 1 else 0
+	var over := _sim.alive_players().size() <= survivors_needed
+	if over:
+		_timer -= delta
+		if _timer <= 0.0:
+			_end_round()
+			return
+		_slow += 1
+		if _slow < 60 and _slow % 3 != 0:
+			return
 	for id: int in _bots:
+		_bots[id].level = bot_level
 		var p := _sim.get_player(id)
 		if p and p.alive:
 			_inputs[id] = _bots[id].think(_sim, p)
@@ -269,19 +300,16 @@ func _tick_round(delta: float) -> void:
 		events_received.emit(_sim.events)
 		_sim.events = []
 
-	# Seul dans la partie, on joue jusqu'à sa propre mort (entraînement).
-	var survivors_needed := 1 if _sim.players.size() > 1 else 0
-	if _sim.alive_players().size() <= survivors_needed:
-		_timer -= delta
-		if _timer <= 0.0:
-			_end_round()
-
 
 func _end_round() -> void:
 	var winner := 0
 	var champion := 0
 	var alive := _sim.alive_players()
-	if _sim.players.size() > 1 and alive.size() == 1 and players.has(alive[0].id):
+	for p in _sim.players:
+		if players.has(p.id):
+			players[p.id]["kills"] += _sim.kills.get(p.id, 0)
+			players[p.id]["deaths"] += 0 if p.alive else 1
+	if players_at_start() > 1 and alive.size() == 1 and players.has(alive[0].id):
 		winner = alive[0].id
 		players[winner]["score"] += 1
 		if players[winner]["score"] >= target_score:
@@ -332,3 +360,62 @@ func _sync_snapshot(bytes: PackedByteArray) -> void:
 @rpc("authority", "call_remote", "reliable")
 func _sync_events(events: Array) -> void:
 	events_received.emit(events)
+
+
+## Seul dans la partie, on joue jusqu'à sa propre mort (entraînement).
+func players_at_start() -> int:
+	return _sim.players.filter(func(p: Sim.Player) -> bool: return not p.is_clone()).size() if _sim else 0
+
+
+# --- Apparence ---------------------------------------------------------------
+
+func choose_look(hat: int, color: int) -> void:
+	my_hat = hat
+	my_color = color
+	if phase == Phase.NONE:
+		return
+	if is_host():
+		_store_look(1, hat, color)
+	else:
+		_send_look.rpc_id(1, hat, color)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _send_look(hat: int, color: int) -> void:
+	if multiplayer.is_server():
+		_store_look(multiplayer.get_remote_sender_id(), hat, color)
+
+
+func _store_look(id: int, hat: int, color: int) -> void:
+	if players.has(id):
+		players[id]["hat"] = _valid_hat(hat)
+		players[id]["color"] = _free_color(id, color)
+		_broadcast_players()
+
+
+func _valid_hat(hat: Variant) -> int:
+	return clampi(hat, 0, Hats.LIST.size() - 1) if hat is int else 0
+
+
+## La couleur voulue si elle est libre, sinon la sienne, sinon la première libre.
+func _free_color(id: int, wanted: int) -> int:
+	var used := []
+	for other: int in players:
+		if other != id:
+			used.append(players[other]["color"])
+	if wanted >= 0 and wanted < COLORS.size() and not used.has(wanted):
+		return wanted
+	if players.has(id):
+		return players[id]["color"]
+	var color := 0
+	while used.has(color):
+		color += 1
+	return color
+
+
+## Latence vers l'hôte en millisecondes, -1 si sans objet.
+func ping() -> int:
+	var peer := multiplayer.multiplayer_peer as ENetMultiplayerPeer
+	if peer == null or is_host() or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
+		return -1
+	return int(peer.get_peer(1).get_statistic(ENetPacketPeer.PEER_ROUND_TRIP_TIME))
