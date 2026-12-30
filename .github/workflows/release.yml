@@ -41,12 +41,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Installer Godot
-        shell: bash
+        shell: powershell
         run: |
-          curl -fsSL --retry 3 -o godot.zip "$GODOT_URL/Godot_v4.8-stable_win64.exe.zip"
-          echo "$WINDOWS_SHA  godot.zip" | sha512sum -c -
-          unzip -q godot.zip -d godot_bin
-          touch godot_bin/.gdignore
+          curl.exe -fsSL --retry 3 -o godot.zip "$env:GODOT_URL/Godot_v4.8-stable_win64.exe.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Telechargement de Godot impossible" }
+          if ((Get-FileHash godot.zip -Algorithm SHA512).Hash -ne $env:WINDOWS_SHA) { throw "Somme SHA512 incorrecte" }
+          Expand-Archive godot.zip -DestinationPath godot_bin
+          New-Item godot_bin/.gdignore -ItemType File | Out-Null
       - name: Importer le projet
         shell: bash
         run: ./godot_bin/Godot_v4.8-stable_win64_console.exe --headless --path . --import
