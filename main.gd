@@ -108,7 +108,7 @@ func _on_phase_changed() -> void:
 		_lobby.refresh()
 		_view.reset()
 		_music.play("calme")
-		if Net.phase_info.get("winner", 0) == Net.my_id() or Net.phase_info.get("champion", 0) != 0:
+		if Net.shares_win(Net.my_id(), "winner") or Net.phase_info.get("champion", 0) != 0:
 			_view.sfx.play("win")
 	Input.set_default_cursor_shape(Input.CURSOR_CROSS if playing else Input.CURSOR_ARROW)
 
@@ -169,8 +169,12 @@ func _physics_process(_delta: float) -> void:
 			look = stick
 		if look != Vector2.ZERO:
 			_view.aim = look.angle()
+		# Au stick, pas de curseur : on vise loin devant.
+		_view.reach = 700.0
 	else:
-		_view.aim = (_view.get_local_mouse_position() - _view.my_position()).angle()
+		var cursor := _view.get_local_mouse_position() - _view.my_position()
+		_view.aim = cursor.angle()
+		_view.reach = cursor.length()
 
 	var buttons := 0
 	if _pause.visible or _options.visible:
@@ -184,7 +188,7 @@ func _physics_process(_delta: float) -> void:
 		for i in 4:
 			if Input.is_action_pressed("emote_%d" % i):
 				buttons |= 16 << i
-	Net.send_input(move, _view.aim, buttons)
+	Net.send_input(move, _view.aim, _view.reach, buttons)
 
 
 func _stick(x: JoyAxis, y: JoyAxis) -> Vector2:

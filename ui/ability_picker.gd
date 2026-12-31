@@ -101,12 +101,7 @@ func _choose_slot(slot: int) -> void:
 
 
 func _pick(ability: int) -> void:
-	var other := selected.find(ability)
-	if other == _slot:
-		return
-	# Déjà choisi ailleurs : on échange les deux emplacements.
-	if other >= 0 and ability != Abilities.RANDOM:
-		selected[other] = selected[_slot]
+	# Le même pouvoir peut remplir plusieurs emplacements.
 	selected[_slot] = ability
 	_slot = (_slot + 1) % Abilities.SLOTS
 	_redraw()
@@ -128,7 +123,9 @@ func _describe(ability: int) -> void:
 	var a: Dictionary = Abilities.LIST[ability]
 	_name.text = a["name"]
 	var meta := PackedStringArray()
-	if a["cd"] > 0.0:
+	if Abilities.only_once(ability):
+		meta.append("une fois par manche")
+	elif a["cd"] > 0.0:
 		meta.append("recharge %s\u00a0s" % str(a["cd"]).trim_suffix(".0").replace(".", ","))
 	if Abilities.needs_ground(ability):
 		meta.append("au sol seulement")
@@ -145,15 +142,18 @@ func _draw_slot(b: Button, i: int) -> void:
 
 
 func _draw_card(card: Button, ability: int) -> void:
-	var slot := selected.find(ability)
+	var count := selected.count(ability)
 	var c := Vector2(card.size.x / 2, 50)
 	card.draw_colored_polygon(Ink.blot(c, 48.0 if card.is_hovered() else 43.0, ability, 16), Ink.PAPER)
 	Icons.draw(card, ability, c, 30)
 	card.draw_string(card.get_theme_default_font(), Vector2(-20, 122), Abilities.LIST[ability]["name"], HORIZONTAL_ALIGNMENT_CENTER, card.size.x + 40, 25, Ink.INK)
-	if slot >= 0:
+	if count:
 		# Entouré à la main, avec un trait qui dépasse.
 		var ring := PackedVector2Array()
 		for i in 27:
 			var t := -1.9 + i * TAU / 24.0
 			ring.append(c + Vector2.from_angle(t) * Vector2(50 + i * 0.2, 47 + sin(i * 0.6 + ability) * 2.0))
 		card.draw_polyline(ring, Style.ACCENT, 5.0, true)
+		if count > 1:
+			card.draw_string_outline(Style.BOLD, c + Vector2(20, 42), "x%d" % count, HORIZONTAL_ALIGNMENT_LEFT, -1, 34, 12, Ink.INK)
+			card.draw_string(Style.BOLD, c + Vector2(20, 42), "x%d" % count, HORIZONTAL_ALIGNMENT_LEFT, -1, 34, Ink.PAPER)

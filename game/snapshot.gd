@@ -14,6 +14,7 @@ const GONE := 32
 const PHASE := 64               ## Seconde étape d'un pouvoir (rayon allumé, plongée…).
 const ROPED := 128
 const NOBODY := 255
+const SPENT := 2.0              ## Recharge d'un pouvoir déjà utilisé pour toute la manche.
 
 
 static func encode(sim: Sim) -> PackedByteArray:
@@ -34,7 +35,7 @@ static func encode(sim: Sim) -> PackedByteArray:
 		_put_pos(b, p.pos)
 		_put_angle(b, p.normal.angle())
 		_put_angle(b, p.aim)
-		b.put_u8(clampi(roundi(p.scale * 80.0), 0, 255))
+		b.put_half(p.scale)
 		var flags := 0
 		if p.alive: flags |= ALIVE
 		if p.plat: flags |= GROUNDED
@@ -45,25 +46,30 @@ static func encode(sim: Sim) -> PackedByteArray:
 		if p.phase == 1: flags |= PHASE
 		if p.hook: flags |= ROPED
 		b.put_u8(flags)
-		b.put_u8(p.act + 1)
+		b.put_u8((p.act + 1) | (p.act_slot << 6))
 		b.put_u8(clampi(roundi(p.charge * 255.0), 0, 255))
 		if p.act == Abilities.BEAM:
 			_put_pos(b, p.point)
+		elif p.act == Abilities.PLATFORM and p.built:
+			_put_pos(b, Vector2(p.built.half, p.built.tall) * p.built.scale + Vector2.ONE * p.built.rad())
 		elif p.hook:
 			_put_pos(b, p.hook.pos)
 		if p.is_clone():
 			continue
 		for i in Abilities.SLOTS:
 			b.put_u8(p.abilities[i])
-			b.put_u8(clampi(ceili(p.cooldowns[i] / float(Abilities.LIST[p.abilities[i]]["cd"]) * 255.0), 0, 255))
+			var left := p.cooldowns[i]
+			b.put_u8(255 if is_inf(left) else clampi(ceili(left / float(Abilities.LIST[p.abilities[i]]["cd"]) * 254.0), 0, 254))
 	b.put_u8(sim.platforms.size())
 	for pl in sim.platforms:
 		b.put_u16(pl.id & 0xffff)
 		_put_pos(b, pl.pos)
 		_put_angle(b, pl.angle)
-		b.put_u16(roundi(pl.half * pl.scale * 8.0))
-		b.put_u16(roundi(pl.rad() * 8.0))
-		b.put_u8((1 if pl.made_by != 0 else 0) | (2 if pl.shake_t > 0.0 else 0) | (4 if pl.gone_t > 0.0 else 0))
+		b.put_half(pl.half * pl.scale)
+		b.put_half(pl.tall * pl.scale)
+		b.put_half(pl.rad())
+		b.put_u8((1 if pl.made_by != 0 else 0) | (2 if pl.shake_t > 0.0 else 0) | (4 if pl.gone_t > 0.0 else 0) \
+				| (8 if pl.building else 0))
 	var count := mini(sim.entities.size(), 255)
 	b.put_u8(count)
 	for i in count:
@@ -73,7 +79,7 @@ static func encode(sim: Sim) -> PackedByteArray:
 		b.put_u8(index.get(e.owner, NOBODY))
 		_put_pos(b, e.pos)
 		b.put_u8(roundi(wrapf(e.vel.angle(), 0.0, TAU) / TAU * 255.0))
-		b.put_u8(clampi(roundi(e.radius), 0, 255))
+		b.put_half(e.radius)
 		b.put_u8(clampi(roundi(e.age * 30.0), 0, 255))
 		if e.kind == Sim.Kind.COIL:
 			b.put_u16(e.link & 0xffff)
@@ -92,23 +98,26 @@ static func decode(bytes: PackedByteArray) -> Dictionary:
 	for _i in b.get_u8():
 		var p := {
 			"id": b.get_32(), "owner": b.get_32(), "pos": _get_pos(b), "normal": _get_angle(b),
-			"aim": _get_angle(b), "scale": b.get_u8() / 80.0, "flags": b.get_u8(),
-			"act": b.get_u8() - 1, "charge": b.get_u8() / 255.0, "point": Vector2.ZERO,
+			"aim": _get_angle(b), "scale": b.get_half(), "flags": b.get_u8(),
+			"act": b.get_u8(), "charge": b.get_u8() / 255.0, "point": Vector2.ZERO,
 			"abilities": [], "cooldowns": [],
 		}
-		if p["act"] == Abilities.BEAM or p["flags"] & ROPED:
+		p["slot"] = p["act"] >> 6
+		p["act"] = (p["act"] & 63) - 1
+		if p["act"] in [Abilities.BEAM, Abilities.PLATFORM] or p["flags"] & ROPED:
 			p["point"] = _get_pos(b)
 		if p["id"] == p["owner"]:
 			ids.append(p["id"])
 			for _s in Abilities.SLOTS:
 				p["abilities"].append(b.get_u8())
-				p["cooldowns"].append(b.get_u8() / 255.0)
+				var left := b.get_u8()
+				p["cooldowns"].append(SPENT if left == 255 else left / 254.0)
 		players.append(p)
 	var platforms: Array[Dictionary] = []
 	for _i in b.get_u8():
 		platforms.append({
 			"id": b.get_u16(), "pos": _get_pos(b), "angle": _get_angle(b),
-			"half": b.get_u16() / 8.0, "radius": b.get_u16() / 8.0, "flags": b.get_u8(),
+			"half": b.get_half(), "tall": b.get_half(), "radius": b.get_half(), "flags": b.get_u8(),
 		})
 	var entities: Array[Dictionary] = []
 	for _i in b.get_u8():
@@ -121,7 +130,7 @@ static func decode(bytes: PackedByteArray) -> Dictionary:
 		e["owner"] = ids[owner] if owner < ids.size() else 0
 		e["pos"] = _get_pos(b)
 		e["angle"] = b.get_u8() / 255.0 * TAU
-		e["radius"] = float(b.get_u8())
+		e["radius"] = b.get_half()
 		e["age"] = b.get_u8() / 30.0
 		e["link"] = b.get_u16() if e["kind"] == Sim.Kind.COIL else 0
 		entities.append(e)

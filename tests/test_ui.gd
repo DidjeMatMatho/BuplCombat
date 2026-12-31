@@ -80,6 +80,25 @@ func _go() -> void:
 		for i in 2: await process_frame
 		steady = steady and pick._cards[1].global_position == spot
 	check("changer de chapeau ne décale rien", steady)
+	pick._slot = 0
+	pick._pick(17)
+	pick._pick(17)
+	check("le même pouvoir dans plusieurs emplacements", pick.selected.count(17) >= 2)
+	check("chacun pour soi au départ, sans réglage de tir allié", net.team_count == 0 and not lobby._allies.visible)
+	lobby._cycle_mode()
+	await process_frame
+	check("mode deux équipes affiché", net.team_count == 2 and lobby._allies.visible and net.team_of(1) >= 0)
+	var before: int = net.team_of(1)
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	click.position = Vector2(60.0 + lobby._bench_step() * (lobby._bench_order().find(1) + 0.5), 100)
+	lobby._on_bench_input(click)
+	check("cliquer sur un slime change son équipe", net.team_of(1) != before)
+	lobby._allies.pressed.emit()
+	check("tir allié activé", net.friendly_fire)
+	while net.team_count: lobby._cycle_mode()
+	net.set_friendly_fire(false)
 	main._open_options(main._lobby)
 	net.start_match()
 	await process_frame

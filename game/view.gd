@@ -18,10 +18,12 @@ const Snapshot = preload("res://game/snapshot.gd")
 const Water = preload("res://game/water.gd")
 
 const SIZE := Sim.WORLD
+const SPLIT_TIME := 0.32
 const EMOTES: Array[String] = ["hé hé", "oups", "viens voir", "bien joué"]
 
 var using_pad := false
 var aim := 0.0
+var reach := 400.0              ## Distance entre soi et le curseur.
 var sfx: Sfx
 var hud: Hud
 
@@ -30,6 +32,7 @@ var _shown := {}                ## Positions lissées : clé -> Vector2
 var _anim := {}                 ## Animation de chaque slime : id -> dictionnaire
 var _grounds := {}              ## Nœud de chaque plateforme : id -> PlatformView
 var _bubbles := {}              ## Émotes en cours : id -> [texte, temps restant]
+var _splits: Array[Dictionary] = []  ## Mitoses en cours.
 var _shake := 0.0
 var _clock := 0.0
 var _zoom := 0.0                ## Gros plan sur la dernière mort.
@@ -74,6 +77,7 @@ func reset() -> void:
 		_grounds[id].queue_free()
 	_grounds.clear()
 	_bubbles.clear()
+	_splits.clear()
 	_fx.clear()
 	hud.reset()
 	_shake = 0.0
@@ -93,8 +97,12 @@ func my_position() -> Vector2:
 	return _shown.get("p%d" % Net.my_id(), SIZE / 2)
 
 
+func shown_position(p: Dictionary) -> Vector2:
+	return _shown.get("p%d" % p["id"], p["pos"])
+
+
 func color_of(id: int) -> Color:
-	return Net.COLORS[Net.players[id]["color"]] if Net.players.has(id) else Color.GRAY
+	return Net.color_of(id)
 
 
 func name_of(id: int) -> String:
@@ -119,6 +127,9 @@ func _process(delta: float) -> void:
 		_bubbles[id][1] -= delta
 		if _bubbles[id][1] <= 0.0:
 			_bubbles.erase(id)
+	for s in _splits:
+		s["life"] -= delta
+	_splits = _splits.filter(func(s: Dictionary) -> bool: return s["life"] > 0.0)
 	_shake = move_toward(_shake, 0.0, delta * 45.0)
 	_flash = move_toward(_flash, 0.0, delta * 3.0)
 	_zoom = move_toward(_zoom, 0.0, delta * 0.55)
@@ -321,8 +332,26 @@ func _on_event(what: String, pos: Vector2, value: Variant) -> void:
 		"vanish":
 			_fx.ring(pos, 80.0, Icons.TINTS[Abilities.BLINK_GUN], 0.4, 7.0, value == 1)
 			_fx.burst(pos, 16, Icons.TINTS[Abilities.BLINK_GUN], 240.0, 6.0, {"gravity": 0.0, "area": 40.0})
-		"copy":
-			_fx.ring(pos, 90.0, Icons.TINTS[Abilities.DUPLICATOR], 0.4)
+		"split":
+			if value[0] == 2:
+				# Le terrain casse net, avec des miettes.
+				_fx.burst(pos, 16, _bg.palette()["earth"], 380.0, 10.0, {"shape": 2, "life": 0.6})
+				_add_shake(6.0)
+			else:
+				_start_split(value[0], value[1], value[2])
+			_fx.burst(pos, 10, Ink.PAPER, 220.0, 5.0, {"gravity": 0.0, "life": 0.3})
+		"gulp":
+			_anim_of(value[0])["speed"] = 9.0
+			_fx.burst(pos, 9, color_of(value[1]), 260.0, 7.0, {"life": 0.4})
+			_fx.text(pos + Vector2(0, -30), "miam", Ink.PAPER, 40)
+		"squash":
+			_fx.burst(pos, 18, color_of(value), 700.0, 10.0, {"life": 0.5})
+			_fx.text(pos + Vector2(0, -20), "splotch", Ink.PAPER, 34)
+			_add_shake(9.0)
+		"devour":
+			_fx.ring(pos, 170.0 + value * 2.0, Ink.INK, 0.6, 12.0, true)
+			_fx.burst(pos, 18, _bg.palette()["earth"], 420.0, 11.0, {"shape": 2, "life": 0.6})
+			_add_shake(16.0)
 		"dash":
 			_fx.burst(pos, 14, color_of(value), 260.0, 8.0, {"life": 0.4})
 		"rise":
@@ -380,13 +409,16 @@ func _add_shake(amount: float) -> void:
 func _maybe_final_shot(pos: Vector2) -> void:
 	if _state.is_empty() or _zoom > 0.0:
 		return
-	var alive := 0
-	var total := 0
+	# Un camp : une équipe, ou un joueur quand chacun joue pour soi.
+	var alive := {}
+	var total := {}
 	for p: Dictionary in _state["players"]:
 		if p["id"] == p["owner"]:
-			total += 1
-			alive += 1 if p["flags"] & Snapshot.ALIVE else 0
-	if total > 1 and alive <= 1:
+			var side := Vector2i(maxi(-1, Net.team_of(p["id"])), 0 if Net.team_count else p["id"])
+			total[side] = true
+			if p["flags"] & Snapshot.ALIVE:
+				alive[side] = true
+	if total.size() > 1 and alive.size() <= 1:
 		_zoom = 1.0
 		_focus = pos.clamp(Vector2(300, 200), SIZE - Vector2(300, 200))
 		sfx.play("final", pos)
@@ -397,6 +429,8 @@ func _maybe_final_shot(pos: Vector2) -> void:
 func _draw() -> void:
 	if _state.is_empty():
 		return
+	for s in _splits:
+		_draw_split(s)
 	for e: Dictionary in _state["entities"]:
 		if e["kind"] != Sim.Kind.CLOUD:
 			_draw_entity(e)
@@ -451,7 +485,7 @@ func _draw_player(p: Dictionary) -> void:
 		_draw_act_under(p, c, r, look, mine)
 	match act:
 		Abilities.ROCK: _draw_rock(c, r, color, a["spin"])
-		Abilities.PLATFORM: _draw_built(p, c, color, look)
+		Abilities.PLATFORM: _draw_built(p, c, color)
 		Abilities.DRILL: _draw_drill(c, r, color, Vector2.from_angle(p["normal"]))
 		_: _draw_slime(p, c, r, color, look, alpha, a, owner)
 	if flags & Snapshot.SHIELD:
@@ -539,7 +573,7 @@ func _draw_slime(p: Dictionary, c: Vector2, r: float, color: Color, look: Vector
 		var ripple := 1.0 + sin(t * 3.0 + _clock * 5.0 + p["id"]) * 0.012 * wobble
 		pts.append(c + (right * x + up * y) * r * ripple)
 		lit.append(c + shift + (right * x + up * y) * r * ripple * 0.86)
-	Ink.shape(self, pts, Color(color.darkened(0.2), alpha), 3.6 * clampf(p["scale"], 0.7, 1.5))
+	Ink.shape(self, pts, Color(color.darkened(0.2), alpha), 3.6 * clampf(p["scale"], 0.7, 2.5))
 	draw_colored_polygon(lit, Color(color, alpha))
 	# Le corps s'étire selon la vitesse ; la tête, elle, reste en haut.
 	right = Vector2(-head.y, head.x)
@@ -578,12 +612,13 @@ func _draw_rock(c: Vector2, r: float, color: Color, spin: float) -> void:
 		draw_circle(eye, r * 0.05, Color.BLACK)
 
 
-func _draw_built(p: Dictionary, c: Vector2, color: Color, look: Vector2) -> void:
-	draw_set_transform(c, look.angle())
-	var half := Sim.built_half(p["charge"])
-	Ink.shape(self, PlatformView._capsule(half, 25.0), color, 4.0)
+func _draw_built(p: Dictionary, c: Vector2, color: Color) -> void:
+	var size: Vector2 = p["point"]
+	var r: float = Sim.PLAYER_RADIUS * p["scale"] * 0.45
+	draw_set_transform(c, p["normal"] + PI / 2)
+	Ink.shape(self, PlatformView.outline(size.x - r, size.y - r, r), color, 4.0)
 	draw_set_transform(Vector2.ZERO)
-	Ink.face(self, Net.players[p["owner"]]["color"] if Net.players.has(p["owner"]) else 0, c, 25.0, Vector2.UP, Vector2.ZERO, 1, false)
+	Ink.face(self, Net.players[p["owner"]]["color"] if Net.players.has(p["owner"]) else 0, c, clampf(minf(size.x, size.y) * 0.9, 18.0, 60.0), Vector2.from_angle(p["normal"]), Vector2.ZERO, 1, false)
 
 
 func _draw_drill(c: Vector2, r: float, color: Color, back: Vector2) -> void:
@@ -626,6 +661,14 @@ func _draw_act_under(p: Dictionary, c: Vector2, r: float, look: Vector2, mine: b
 				Ink.shape(self, Ink.blot(end, 22.0 * pulse, int(_clock * 12.0), 9), Ink.PAPER, 5.0)
 			else:
 				draw_line(c, c + look * 900.0, Color(tint, 0.35), 2.0, true)
+				# La boule grossit pendant la charge, les traits s'y engouffrent.
+				var charge := clampf(p["act_t"] / Sim.BEAM_WINDUP, 0.0, 1.0) if p.has("act_t") else 0.6
+				var tip := c + look * (r + 14.0)
+				for i in 6:
+					var u := fposmod(i * 0.37 + _clock * 3.0, 1.0)
+					var a := i * TAU / 6.0 + 0.4
+					Ink.stroke(self, tip + Vector2.from_angle(a) * (62.0 - u * 40.0), tip + Vector2.from_angle(a) * (44.0 - u * 34.0), 5.0, tint)
+				Ink.shape(self, Ink.blot(tip, 7.0 + 15.0 * charge, int(_clock * 12.0), 9), Ink.PAPER, 5.0)
 		Abilities.MAGNET:
 			var n := look.orthogonal()
 			for i in 6:
@@ -655,7 +698,8 @@ func _draw_act_over(p: Dictionary, c: Vector2, r: float, look: Vector2, phase: b
 			draw_polyline([top, hand + pull - look * 4.0, low], Color.WHITE, 1.8, true)
 			draw_line(hand + pull, hand + pull + look * 32.0, Color("e8c39e"), 4.0, true)
 		Abilities.GRENADE, Abilities.SMOKE:
-			draw_circle(hand, 10.0, Color("3f7d20") if act == Abilities.GRENADE else Color("8a93a6"), true, -1.0, true)
+			if act == Abilities.SMOKE:
+				draw_circle(hand, 10.0, Color("8a93a6"), true, -1.0, true)
 			_draw_arc_preview(p, c, look, charge)
 		Abilities.BLINK_GUN, Abilities.GROWTH, Abilities.SHRINK, Abilities.DUPLICATOR:
 			draw_line(hand - look * 8.0, hand + look * 16.0, Color("39415a"), 13.0, true)
@@ -695,6 +739,43 @@ func _draw_arc_preview(p: Dictionary, c: Vector2, look: Vector2, charge: float) 
 	for i in range(1, 11):
 		var t := i * 0.055
 		draw_circle(c + v * t + Vector2(0, 650.0 * t * t), 4.0 - i * 0.28, Color(1, 1, 1, 0.7 - i * 0.055))
+
+
+## Mitose d'un joueur ou d'un objet : un col de matière relie encore les deux moitiés, puis se rompt.
+func _draw_split(s: Dictionary) -> void:
+	var key: String = ["p%d", "e%d"][s["kind"]]
+	var a: Vector2 = _shown.get(key % s["a"], Vector2.INF)
+	var b: Vector2 = _shown.get(key % s["b"], Vector2.INF)
+	if a == Vector2.INF or b == Vector2.INF or a.distance_to(b) < 1.0:
+		return
+	var left: float = s["life"] / SPLIT_TIME
+	var n := (b - a).normalized().orthogonal()
+	var top := PackedVector2Array()
+	var low := PackedVector2Array()
+	for i in 13:
+		var t := i / 12.0
+		var pinch := maxf(0.06, lerpf(1.0, left * left, sin(t * PI)))
+		top.append(a.lerp(b, t) + n * s["width"] * pinch)
+		low.append(a.lerp(b, t) - n * s["width"] * pinch)
+	low.reverse()
+	Ink.shape(self, top + low, s["color"], 3.6)
+
+
+func _start_split(kind: int, a: int, b: int) -> void:
+	var width := 9.0
+	var color := Ink.INK
+	match kind:
+		0:
+			for p: Dictionary in _state["players"]:
+				if p["id"] == a:
+					width = Sim.PLAYER_RADIUS * p["scale"] * 0.8
+					color = color_of(p["owner"])
+			_anim_of(a)["speed"] = 6.0
+			_anim_of(b)["speed"] = 6.0
+		1:
+			a &= 0xffff
+			b &= 0xffff
+	_splits.append({"kind": kind, "a": a, "b": b, "life": SPLIT_TIME, "width": width, "color": color})
 
 
 func _draw_bubble(c: Vector2, text: String, left: float) -> void:
@@ -742,7 +823,7 @@ func _draw_entity(e: Dictionary) -> void:
 				var u := fposmod(i / 9.0 - _clock * 0.55, 1.0)
 				var a := i * 2.4 - u * 2.6
 				var far := r * open * (1.1 + u * 2.6)
-				Ink.stroke(self, c + Vector2.from_angle(a) * far, c + Vector2.from_angle(a + 0.62) * far * 0.8, 9.0 * (1.0 - u * 0.6), Ink.INK)
+				Ink.stroke(self, c + Vector2.from_angle(a) * far, c + Vector2.from_angle(a + 0.62) * far * 0.8, 9.0 * sqrt(maxf(1.0, r / 26.0)) * (1.0 - u * 0.6), Ink.INK)
 			draw_colored_polygon(Ink.blot(c, r * open * 1.2, int(_clock * 8.0)), Ink.INK)
 			draw_circle(c, r * open * 0.3, tint, true, -1.0, true)
 		Sim.Kind.MISSILE:

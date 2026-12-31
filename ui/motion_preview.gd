@@ -15,7 +15,7 @@ var _clock := 0.0
 func _init() -> void:
 	custom_minimum_size = Vector2(700, 0)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_ground.setup(1, {"half": 210.0, "radius": 52.0, "angle": 0.0}, Maps.THEMES["prairie"])
+	_ground.setup(1, {"half": 210.0, "tall": 0.0, "radius": 52.0, "angle": 0.0}, Maps.THEMES["prairie"])
 	_ground.material = _boil.ground
 	add_child(_ground)
 	_slime.material = _boil.actors
@@ -29,6 +29,6 @@ func _process(delta: float) -> void:
 	_clock += delta
 	_boil.tick(delta)
 	var c := Vector2(370, 640)
-	_ground.update({"half": 210.0, "radius": 52.0, "angle": 0.0, "flags": 0}, c, delta)
+	_ground.update({"half": 210.0, "tall": 0.0, "radius": 52.0, "angle": 0.0, "flags": 0}, c, delta)
 	_slime.position = c - Vector2(0, 112)
 	_slime.queue_redraw()

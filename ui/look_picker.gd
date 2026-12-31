@@ -69,7 +69,7 @@ func _draw_preview() -> void:
 
 
 ## Slime des menus : même recette que dans game/view.gd, posé au sol.
-static func draw_slime(ci: CanvasItem, c: Vector2, r: float, color: Color, hat: int, clock: float, look := Vector2.ZERO, mood := 0) -> void:
+static func draw_slime(ci: CanvasItem, c: Vector2, r: float, color: Color, hat: int, clock: float, look := Vector2.ZERO, mood := 0, face := -1) -> void:
 	var wave := sin(clock * 3.0) * 0.035
 	var pts := PackedVector2Array()
 	var lit := PackedVector2Array()
@@ -82,5 +82,5 @@ static func draw_slime(ci: CanvasItem, c: Vector2, r: float, color: Color, hat: 
 		lit.append(c + d * 0.86 + Vector2(-0.09, -0.1) * r)
 	Ink.shape(ci, pts, color.darkened(0.2), clampf(r * 0.13, 2.5, 7.0))
 	ci.draw_colored_polygon(lit, color)
-	Ink.face(ci, Net.COLORS.find(color), c, r, Vector2.UP, look, mood, fposmod(clock, 4.1) < 0.12)
+	Ink.face(ci, face if face >= 0 else Net.COLORS.find(color), c, r, Vector2.UP, look, mood, fposmod(clock, 4.1) < 0.12)
 	Hats.draw(ci, hat, c + Vector2(0, -r * 0.86 * (1.0 - wave)), Vector2.UP, r, 1.0, clock)

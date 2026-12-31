@@ -165,10 +165,11 @@ static func draw(ci: CanvasItem, ability: int, c: Vector2, s: float, alpha := 1.
 			ci.draw_line(c + Vector2(-0.4, 0.4) * s, c + Vector2(0.85, -0.85) * s, Color(1, 1, 1, alpha), w, true)
 			ci.draw_circle(c + Vector2(-0.45, 0.45) * s, s * 0.32, col, true, -1.0, true)
 		Abilities.DUPLICATOR:
-			_round_rect(ci, c + Vector2(-0.22, -0.22) * s, s * 0.44, dim)
-			_round_rect(ci, c + Vector2(0.22, 0.22) * s, s * 0.44, col)
-			ci.draw_line(c + Vector2(0.22, 0.0) * s, c + Vector2(0.22, 0.44) * s, Color(Color("f7f1e1"), alpha), w * 0.8, true)
-			ci.draw_line(c + Vector2(0.0, 0.22) * s, c + Vector2(0.44, 0.22) * s, Color(Color("f7f1e1"), alpha), w * 0.8, true)
+			# Une cellule qui se pince en deux.
+			ci.draw_line(c - Vector2(0.4, 0) * s, c + Vector2(0.4, 0) * s, dim, w * 2.2)
+			for side: float in [-1.0, 1.0]:
+				ci.draw_circle(c + Vector2(0.44 * side, 0) * s, s * 0.4, col, true, -1.0, true)
+				ci.draw_circle(c + Vector2(0.44 * side, 0) * s, s * 0.14, Color(Color("f7f1e1"), alpha), true, -1.0, true)
 		Abilities.MAGNET:
 			ci.draw_arc(c + Vector2(0, 0.12) * s, s * 0.46, 0, PI, 18, col, w * 2.0, true)
 			for side: float in [-1.0, 1.0]:

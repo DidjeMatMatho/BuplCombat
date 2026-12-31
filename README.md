@@ -1,9 +1,12 @@
 # Bupl Combat
 
 Jeu de baston de slimes en LAN, de 2 à 12 joueurs (bots compris), inspiré de Bopl Battle.
-Un coup suffit pour mourir. Le dernier en vie gagne la manche. Après 45 s, l'eau monte.
+Un coup suffit pour mourir. Le dernier en vie (ou la dernière équipe) gagne la manche. Après 45 s, l'eau monte.
 
-- 29 pouvoirs, plus « Hasard » qui en tire un à chaque manche.
+- 29 pouvoirs, plus « Hasard » qui en tire un à chaque manche. Le même peut remplir plusieurs emplacements.
+- Chacun pour soi, ou 2 à 4 équipes, avec ou sans tir allié.
+- Un slime deux fois plus gros qu'un autre le mange au contact. Entre deux plateformes, on finit écrasé.
+- Les plateformes se poussent, sortent de l'écran et se perdent. Les joueurs aussi.
 - 10 arènes, chacune avec son décor.
 - 7 manches spéciales : sans gravité, turbo, géants, minus, chute de pierres, grande marée, panne de courant.
 - 12 chapeaux, émotes, bots à trois niveaux, musique et bruitages synthétisés par le jeu.
@@ -23,6 +26,7 @@ Il faut Godot 4.8 : `winget install GodotEngine.GodotEngine`, puis ouvrir `proje
 
 1. Un joueur clique sur « Héberger une partie » et autorise le jeu dans le pare-feu Windows (réseaux privés).
 2. Les autres voient la partie dans leur menu. Sinon, ils tapent l'adresse IP affichée dans le salon de l'hôte.
+3. En équipes : cliquer sur son slime en bas du salon pour changer de camp. L'hôte peut déplacer tout le monde.
 
 Ports utilisés chez l'hôte : UDP 42420 (jeu) et UDP 42421 (recherche de parties).
 
@@ -58,6 +62,7 @@ Le jeu démarre en plein écran fenêtré. F11 : passer en fenêtre et revenir. 
 - `ui/ink.gd` : le trait commun (contours, visages, bâtons de comptage). Les palettes sont dans `game/maps.gd`.
 - `ui/` : menus. `ui/settings.gd` : réglages enregistrés sur l'ordinateur.
 - `net/` : connexion et déroulement du match, calculé uniquement chez l'hôte.
+- `icon.png` : icône du jeu. `icon.ico` : la même, pour la barre des tâches et le `.exe` Windows.
 
 Police : Londrina Solid, de Marcelo Magalhães (licence OFL, dans `ui/fonts/OFL.txt`).
 
@@ -67,7 +72,7 @@ Police : Londrina Solid, de Marcelo Magalhães (licence OFL, dans `ui/fonts/OFL.
     godot --headless --path . --script res://tests/test_ui.gd
     powershell -File tests\run_lan_test.ps1 -Godot C:\chemin\godot_console.exe
 
-Pour aller plus vite, `test_sim.gd` se découpe : ajouter `-- --part=base`, `powers` ou `bots`.
+Pour aller plus vite, `test_sim.gd` se découpe : ajouter `-- --part=base`, `powers`, `rules` ou `bots`.
 Ne pas lancer le test LAN et le test d'interface en même temps : ils utilisent le même port.
 
 ## Publier une version

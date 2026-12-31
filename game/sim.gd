@@ -12,15 +12,24 @@ const HOLE_RANGE := 430.0
 const RAY_RANGE := 1500.0
 const FREEZE_CHARGE := 9.0
 const FREEZE_TIME := 11.5
-const BEAM_WINDUP := 0.35
+const BEAM_WINDUP := 0.5
 const BEAM_TIME := 5.0
 const MAGNET_RANGE := 720.0
 const COIL_ARM := 0.7
 const ENGINE_TIME := 5.5
 const MINE_ARM := 2.0
 const MINE_RANGE := 95.0
-const MAX_PLATFORMS := 8        ## Par joueur.
-const MAX_ENTITIES := 110
+const MAX_PLATFORMS := 5        ## Par joueur.
+const MAX_ENTITIES := 160
+const FUSE := 3.0               ## La mèche brûle dès que la grenade est en main.
+const SMOKE_TIME := 26.0
+const MAX_CLOUDS := 27          ## Par joueur, soit trois fumigènes.
+const HOLE_MASS := 15.0
+const MAX_ALL_PLATFORMS := 40
+const BUILD_SPEED := 190.0
+const BUILD_TIME := 4.0
+const BUILD_AREA := 100000.0
+const BUILD_SIDE := 640.0
 
 enum Kind {
 	GRENADE, ARROW, HOLE, MINE, MISSILE, TOTEM, ENGINE,
@@ -39,10 +48,6 @@ static func spike_length(age: float) -> float:
 	return 135.0 * clampf((age - 0.22) / 0.08, 0.0, 1.0) * clampf((1.15 - age) / 0.2, 0.0, 1.0)
 
 
-static func built_half(charge: float) -> float:
-	return lerpf(24.0, 150.0, charge)
-
-
 # --- Joueurs -----------------------------------------------------------------
 
 func _step_player(p: Player, input: Dictionary) -> void:
@@ -57,6 +62,7 @@ func _step_player(p: Player, input: Dictionary) -> void:
 				if pressed & (16 << i):
 					_event("emote", p.pos, [p.id, i])
 	p.aim = input.get("aim", p.aim)
+	p.reach = input.get("reach", p.reach)
 	p.life -= DT
 	if p.life <= 0.0:
 		kill(p, 0, -1, true)
@@ -64,7 +70,7 @@ func _step_player(p: Player, input: Dictionary) -> void:
 	p.shield_t = maxf(0.0, p.shield_t - DT)
 	p.hit_t = maxf(0.0, p.hit_t - DT)
 	p.jump_buffer = 0.1 if pressed & BTN_JUMP else p.jump_buffer - DT
-	p.scale = move_toward(p.scale, p.target_scale, DT * 3.0)
+	p.scale = move_toward(p.scale, p.target_scale, DT * 3.0 * maxf(1.0, p.scale))
 	if p.gone_t > 0.0:
 		p.gone_t -= DT
 		if p.gone_t <= 0.0:
@@ -78,10 +84,13 @@ func _step_player(p: Player, input: Dictionary) -> void:
 	if p.act >= 0 and _step_act(p):
 		return
 	var slow := _slowness(p)
+	if p.is_clone():
+		# Le clone est cloué sur place quand l'original ne peut pas bouger.
+		slow = minf(slow, _slowness(get_player(p.owner_id)))
 	if p.plat:
 		_move_ground(p, _walk_direction(p) * WALK_SPEED * slow, slow > 0.3)
 	else:
-		_step_air(p, maxf(slow, 0.4))
+		_step_air(p, 0.0 if p.is_clone() and slow == 0.0 else maxf(slow, 0.4))
 	_hold_rope(p)
 
 
@@ -108,12 +117,14 @@ func _step_slots(p: Player, pressed: int) -> void:
 
 
 func _slowness(p: Player) -> float:
+	if p.gone_t > 0.0:
+		return 0.0
 	if Abilities.AIMED.has(p.act):
 		return 0.5
 	match p.act:
 		Abilities.MISSILE, Abilities.MAGNET: return 0.4
 		Abilities.THROW: return 0.7
-		Abilities.BEAM, Abilities.PUSH, Abilities.TIME_STOP: return 0.0
+		Abilities.BEAM, Abilities.PUSH, Abilities.TIME_STOP, Abilities.PLATFORM: return 0.0
 	return 1.0
 
 
@@ -124,6 +135,10 @@ func _is_lethal(p: Player, other: Player) -> bool:
 		Abilities.ROLL, Abilities.METEOR: return p.phase == 1
 		Abilities.DRILL: return true
 	return false
+
+
+func _digs(p: Player) -> bool:
+	return p.act == Abilities.DRILL
 
 
 ## Une fois tirés, les projectiles se figent dans les airs avec le reste.
@@ -138,7 +153,12 @@ func _drop_act(p: Player) -> void:
 			p.held.holder = null
 		if p.held.kind == Kind.MISSILE:
 			p.held.phase = 1
+		elif p.act == Abilities.GRENADE:
+			p.held.vel = p.vel * 0.5
 		p.held = null
+	if p.built:
+		p.built.building = false
+		p.built = null
 	p.act = -1
 	p.phase = 0
 	p.charge = 0.0
@@ -180,9 +200,12 @@ func _begin(p: Player, ability: int) -> void:
 			_event("drill", p.pos, p.id)
 		Abilities.PLATFORM:
 			_start_act(p, ability)
-			p.plat = null
-			p.vel = Vector2.ZERO
-			_event("place", p.pos, 0)
+			_start_build(p)
+		Abilities.GRENADE:
+			_start_act(p, ability)
+			p.held = _add_entity(Kind.GRENADE, p.owner_id, p.pos, 11.0)
+			p.held.holder = p
+			_hold_out(p, dir)
 		Abilities.BEAM:
 			_start_act(p, ability)
 			p.dir = dir
@@ -201,14 +224,13 @@ func _begin(p: Player, ability: int) -> void:
 			_gust(p)
 		Abilities.BLACK_HOLE:
 			var hole := _shoot(p, Kind.HOLE, dir * 520.0, 26.0)
-			hole.mass = 15.0
+			hole.mass = HOLE_MASS
+			p.cooldowns[p.act_slot] = INF
 		Abilities.INVISIBLE:
 			p.invisible_t = INVISIBLE_TIME
 			_event("vanish", p.pos, 1)
 		Abilities.REVIVE:
-			var old := _find_totem(p.id)
-			if old:
-				old.dead = true
+			_limit(p.id, Kind.TOTEM, p.abilities.count(Abilities.REVIVE))
 			_attach(p, Kind.TOTEM, p.pos, 14.0)
 		Abilities.ENGINE:
 			_limit(p.id, Kind.ENGINE, 4)
@@ -216,7 +238,7 @@ func _begin(p: Player, ability: int) -> void:
 		Abilities.TESLA:
 			_place_coil(p)
 		Abilities.SPIKE:
-			_place_spike(p, dir)
+			_place_spike(p)
 		Abilities.MINE:
 			_shoot(p, Kind.MINE, (dir * 0.7 + Vector2.UP * 0.8) * 270.0, 14.0)
 		Abilities.TELEPORT:
@@ -224,6 +246,7 @@ func _begin(p: Player, ability: int) -> void:
 		Abilities.GRAPPLE:
 			if p.hook == null:
 				p.hook = _shoot(p, Kind.HOOK, dir * 1350.0, 7.0)
+				p.hook_slot = p.act_slot
 			p.cooldowns[p.act_slot] = 0.0
 		_:
 			# Visée, roulade, poussée, aimant : tout se passe pendant le maintien.
@@ -239,6 +262,14 @@ func _step_act(p: Player) -> bool:
 	var dir := Vector2.from_angle(p.aim)
 	if Abilities.AIMED.has(p.act):
 		p.charge = minf(1.0, p.act_t / 0.8)
+		if p.act == Abilities.GRENADE:
+			if p.held == null or p.held.dead or p.held.holder != p:
+				_drop_act(p)
+			elif not holding:
+				_launch_held(p, dir * lerpf(480.0, 1350.0, p.charge) + p.vel * 0.3)
+			else:
+				_hold_out(p, dir)
+			return false
 		if not holding:
 			var ability := p.act
 			var charge := p.charge
@@ -264,9 +295,7 @@ func _step_act(p: Player) -> bool:
 			_step_drill(p, holding, dir)
 			return true
 		Abilities.PLATFORM:
-			p.charge = minf(1.0, p.act_t / 2.5)
-			if (not holding and p.act_t > 0.2) or p.act_t > 4.0:
-				_finish_platform(p)
+			_step_build(p, holding, dir)
 			return true
 		Abilities.MISSILE:
 			var m := p.held
@@ -300,13 +329,18 @@ func _step_act(p: Player) -> bool:
 			if not holding or not p.plat or p.act_t > 8.0:
 				_drop_act(p)
 			else:
+				p.plat.blame(p.owner_id)
 				p.plat.shift_home(p.move * 260.0 * DT)
 				p.plat.vel += p.move * 500.0 * DT
 		Abilities.BEAM:
 			_step_beam(p, holding)
+			if p.act >= 0 and not p.plat and p.phase == 0:
+				# La charge le suspend en l'air.
+				p.vel = Vector2.ZERO
+				return true
 			if p.act >= 0 and not p.plat:
-				# En l'air, le recul du rayon porte le tireur.
-				p.vel -= p.dir * (1500.0 if p.phase == 1 else 0.0) * DT
+				# Ensuite, le recul du rayon porte le tireur.
+				p.vel -= p.dir * 1500.0 * DT
 				p.vel = p.vel.limit_length(700.0)
 				_step_air(p, 0.3, 0.45)
 				return true
@@ -316,8 +350,6 @@ func _step_act(p: Player) -> bool:
 ## Fin de visée : tir.
 func _release(p: Player, ability: int, dir: Vector2, charge: float) -> void:
 	match ability:
-		Abilities.GRENADE:
-			_shoot(p, Kind.GRENADE, dir * lerpf(480.0, 1350.0, charge) + p.vel * 0.3, 11.0)
 		Abilities.SMOKE:
 			_shoot(p, Kind.SMOKE, dir * lerpf(480.0, 1200.0, charge) + p.vel * 0.3, 11.0)
 		Abilities.BOW:
@@ -380,8 +412,9 @@ func _step_meteor(p: Player, holding: bool, dir: Vector2) -> void:
 	if p.phase == 0:
 		p.charge = minf(1.0, p.act_t / 2.0)
 		p.vel = Vector2(p.move.x * 260.0, -1050.0 * clampf(1.0 - p.act_t / 0.4, 0.0, 1.0))
+		if p.pos.y < 40.0:
+			p.vel.y = 0.0
 		p.pos += p.vel * DT
-		p.pos.y = maxf(p.pos.y, 40.0)
 		if (not holding and p.act_t > 0.3) or p.act_t > 2.0:
 			p.phase = 1
 			p.act_t = 0.0
@@ -425,17 +458,63 @@ func _step_drill(p: Player, holding: bool, dir: Vector2) -> void:
 		_drop_act(p)
 
 
+## Le joueur devient un petit carré, posé bien à plat sur son support.
+func _start_build(p: Player) -> void:
+	var r := p.radius()
+	var tilt := wrapf(p.normal.angle() + PI / 2, -PI / 4, PI / 4) if p.plat else 0.0
+	var pl := _add_platform(p.pos, r * 0.55, r * 0.45, tilt, r * 0.55)
+	pl.made_by = p.owner_id
+	pl.building = true
+	p.built = pl
+	p.plat = null
+	p.vel = Vector2.ZERO
+	_event("place", p.pos, 0)
+
+
+## Les côtés tournés vers le curseur avancent jusqu'à lui : on dessine son rectangle.
+func _step_build(p: Player, holding: bool, dir: Vector2) -> void:
+	var pl := p.built
+	if pl == null or not pl.solid():
+		_finish_platform(p)
+		return
+	var edge := Vector2(pl.half, pl.tall) * pl.scale + Vector2.ONE * pl.rad()
+	p.charge = minf(1.0, pl.area() / BUILD_AREA)
+	if p.charge < 1.0:
+		var to := (dir * p.reach).rotated(-pl.angle)
+		var want := Vector2(maxf(0.0, absf(to.x) - edge.x), maxf(0.0, absf(to.y) - edge.y))
+		want = want.min((Vector2.ONE * BUILD_SIDE - edge * 2.0).max(Vector2.ZERO)).limit_length(BUILD_SPEED * DT)
+		pl.half += want.x * 0.5
+		pl.tall += want.y * 0.5
+		pl.shift((want * 0.5 * to.sign()).rotated(pl.angle))
+		pl.blame(p.owner_id)
+	p.pos = pl.pos
+	p.normal = Vector2.UP.rotated(pl.angle)
+	if (not holding and p.act_t > 0.2) or p.act_t > BUILD_TIME:
+		_finish_platform(p)
+
+
 func _finish_platform(p: Player) -> void:
-	var mine := platforms.filter(func(pl: Platform) -> bool: return pl.made_by == p.owner_id)
-	if mine.size() >= MAX_PLATFORMS:
+	var pl := p.built
+	_drop_act(p)
+	if pl == null or not pl.solid():
+		return
+	var mine := platforms.filter(func(o: Platform) -> bool: return o.made_by == p.owner_id)
+	if mine.size() > MAX_PLATFORMS or platforms.size() > MAX_ALL_PLATFORMS:
 		mine[0].dead = true
 		_event("vanish", mine[0].pos, 1)
-	var pl := _add_platform(p.pos, built_half(p.charge), 24.0, p.aim)
-	pl.made_by = p.owner_id
-	_drop_act(p)
-	p.pos = pl.snap(p.pos + Vector2.UP * 60.0, p.radius() + 2.0)
-	p.vel = Vector2.UP * 520.0
+	# On ressort par le premier côté dégagé, le dessus de préférence.
+	for way: Vector2 in [Vector2.UP, Vector2.LEFT, Vector2.RIGHT, Vector2.DOWN]:
+		p.pos = pl.snap(pl.pos + way * 4000.0, p.radius() + 2.0)
+		p.vel = way * 420.0 + Vector2.UP * 100.0
+		if not platforms.any(func(o: Platform) -> bool: return o != pl and o.solid() and o.distance(p.pos) < p.radius()):
+			break
 	_event("place", pl.pos, 0)
+
+
+## Tient un objet à bout de bras, du côté visé.
+func _hold_out(p: Player, dir: Vector2) -> void:
+	p.held.pos = p.pos + dir * (p.radius() + p.held.radius)
+	p.held.vel = dir
 
 
 func _step_beam(p: Player, holding: bool) -> void:
@@ -455,8 +534,24 @@ func _step_beam(p: Player, holding: bool) -> void:
 	var hit := _raycast(from, p.dir, null, false, true)
 	p.point = hit["points"][-1]
 	if hit["platform"]:
+		hit["platform"].blame(p.owner_id)
 		hit["platform"].push(p.point, p.dir * 260.0 * DT)
 	_burn(from, p.point, 13.0, p, Abilities.BEAM)
+	_blow(from, p)
+
+
+## Le rayon chasse devant lui tout ce qu'il n'a pas fait sauter, trous noirs compris.
+func _blow(from: Vector2, p: Player) -> void:
+	for e in entities:
+		if not e.active() or e.holder or e.kind in [Kind.HOOK, Kind.SPIKE, Kind.CLOUD] \
+				or _segment_distance(e.pos, from, p.point) > 13.0 + e.radius:
+			continue
+		e.plat = null
+		if e.kind == Kind.BOULDER:
+			e.owner = p.owner_id
+		# Plus un trou noir est gros, moins il bouge.
+		var weight := clampf(HOLE_MASS / maxf(e.mass, HOLE_MASS), 0.1, 1.0)
+		e.vel = (e.vel + p.dir * 3600.0 * weight * DT).limit_length(1500.0)
 
 
 func _step_magnet(p: Player, holding: bool, dir: Vector2) -> void:
@@ -487,7 +582,7 @@ func _step_magnet(p: Player, holding: bool, dir: Vector2) -> void:
 			_event("grab", e.pos, 0)
 			return
 	for o in players:
-		if o.owner_id != p.owner_id and o.present() and _in_cone(p, dir, o.pos):
+		if o.owner_id != p.owner_id and not spares(p.owner_id, o) and o.present() and _in_cone(p, dir, o.pos):
 			var d := p.pos - o.pos
 			if d.length() > 90.0 and not is_frozen(o.owner_id):
 				_shove(o, d.normalized() * 3000.0 * DT, p.owner_id)
@@ -518,12 +613,13 @@ func _grab(p: Player) -> void:
 
 func _launch_held(p: Player, vel: Vector2) -> void:
 	var e := p.held
+	_drop_act(p)
 	e.pos = p.pos + vel.normalized() * (p.radius() + e.radius + 4.0)
 	e.vel = vel
 	e.owner = p.owner_id
-	if e.kind != Kind.MINE:
-		e.age = minf(e.age, 0.0 if e.kind != Kind.GRENADE else 1.8)
-	_drop_act(p)
+	# Une mèche allumée ne se rembobine pas.
+	if e.kind != Kind.MINE and e.kind != Kind.GRENADE:
+		e.age = 0.0
 	_event("shoot", e.pos, e.kind)
 
 
@@ -533,7 +629,7 @@ func _step_rope(p: Player, pressed: int) -> void:
 	var h := p.hook
 	if h == null:
 		return
-	var slot := p.abilities.find(Abilities.GRAPPLE)
+	var slot := p.hook_slot
 	var reeling := p.buttons & (2 << slot) != 0
 	var tied := h.plat != null or h.victim != null
 	var lost := h.dead or (h.victim and not h.victim.present())
@@ -582,11 +678,16 @@ func _gust(p: Player) -> void:
 	_event("gust", p.pos, GUST_RANGE)
 	for o in players:
 		var d := o.pos - p.pos
-		if o.owner_id != p.owner_id and o.present() and d.length() < GUST_RANGE:
+		if o.owner_id != p.owner_id and not spares(p.owner_id, o) and o.present() and d.length() < GUST_RANGE:
 			if o.act == Abilities.DASH:
 				_drop_act(o)
 			_shove(o, d.normalized() * 1000.0 + Vector2.UP * 250.0, p.owner_id, true)
-	_push_things(p.pos, GUST_RANGE, 900.0, 350.0, p.plat)
+	_push_things(p.pos, GUST_RANGE, 900.0, 350.0, p.plat, p.owner_id)
+	if p.plat:
+		# Action, réaction : sa propre plateforme part à l'opposé.
+		p.plat.blame(p.owner_id)
+		p.plat.push(p.pos, -p.normal * 700.0)
+		p.plat.shift_home(-p.normal * 60.0)
 
 
 func _shockwave(p: Player) -> void:
@@ -602,10 +703,10 @@ func _shockwave(p: Player) -> void:
 			kill(o, p.owner_id, Abilities.METEOR)
 		else:
 			_shove(o, d.normalized() * 850.0 + Vector2.UP * 300.0, p.owner_id)
-	_push_things(p.pos, reach, 700.0, 250.0, p.plat)
+	_push_things(p.pos, reach, 700.0, 250.0, p.plat, p.owner_id)
 
 
-func _push_things(pos: Vector2, reach: float, speed: float, push: float, except: Platform) -> void:
+func _push_things(pos: Vector2, reach: float, speed: float, push: float, except: Platform, by: int) -> void:
 	for e in entities:
 		var d := e.pos - pos
 		if d.length() < reach and not FIXED.has(e.kind) and not e.holder:
@@ -613,7 +714,10 @@ func _push_things(pos: Vector2, reach: float, speed: float, push: float, except:
 			e.vel = d.normalized() * maxf(speed, e.vel.length())
 	for pl in platforms:
 		if pl != except and pl.solid() and pl.distance(pos) < reach:
-			pl.push(pl.axis_point(pos), (pl.pos - pos).normalized() * push)
+			var away := (pl.pos - pos).normalized()
+			pl.blame(by)
+			pl.push(pl.axis_point(pos), away * push)
+			pl.shift_home(away * push * 0.08)
 
 
 func _explode(pos: Vector2, radius: float, owner: int, cause: int) -> void:
@@ -628,6 +732,7 @@ func _explode(pos: Vector2, radius: float, owner: int, cause: int) -> void:
 			_shove(p, d.normalized() * 650.0, owner)
 	for pl in platforms:
 		if pl.solid() and pl.distance(pos) < radius:
+			pl.blame(owner)
 			pl.push(pl.axis_point(pos), (pl.pos - pos).normalized() * 420.0)
 	for e: Entity in entities.duplicate():
 		if e.active() and e.pos.distance_to(pos) < radius + e.radius:
@@ -736,16 +841,16 @@ func _fire_ray(p: Player, ability: int, dir: Vector2) -> void:
 			var grow := ability == Abilities.GROWTH
 			var factor := 1.45 if grow else 0.65
 			if target:
-				target.target_scale = clampf(target.target_scale * factor, 0.45, 2.6)
+				target.target_scale = clampf(target.target_scale * factor, MIN_SCALE, MAX_SCALE)
 			elif e:
 				if e.kind == Kind.HOLE:
-					e.mass = clampf(e.mass * (1.4 if grow else 0.6), 6.0, 90.0)
+					e.mass *= 1.4 if grow else 0.6
 				else:
 					var before := e.power
-					e.power = clampf(e.power * (1.7 if grow else 0.55), 0.4, 3.0)
+					e.power = clampf(e.power * (1.7 if grow else 0.55), MIN_SCALE, MAX_SCALE)
 					e.radius *= e.power / before
 			elif pl:
-				pl.target_scale = clampf(pl.target_scale * factor, 0.4, 1.9)
+				pl.target_scale = clampf(pl.target_scale * factor, MIN_SCALE, MAX_SCALE)
 			if target or e or pl:
 				_event("resize", end, ability)
 		Abilities.BLINK_GUN:
@@ -767,79 +872,109 @@ func _fire_ray(p: Player, ability: int, dir: Vector2) -> void:
 				_event("resize", end, ability)
 		Abilities.DUPLICATOR:
 			if target:
-				_clone_player(target)
+				_split_player(target)
 			elif e:
-				_copy_entity(e)
+				_split_entity(e)
 			elif pl:
-				_copy_platform(pl, p)
+				_split_platform(pl, p)
 
 
-func _clone_player(target: Player) -> void:
+## Mitose : la cible s'étire et se divise en deux moitiés égales, qui s'écartent
+## de part et d'autre puis reprennent leur taille.
+func _split_player(target: Player) -> void:
 	var owner := get_player(target.owner_id)
 	if owner == null or not owner.alive:
 		return
 	var clones := players.filter(func(o: Player) -> bool: return o.owner_id == owner.id and o.is_clone())
 	if clones.size() >= 2:
 		return
+	var side := target.normal.orthogonal() if target.plat else Vector2.RIGHT
+	var up := target.normal if target.plat else Vector2.UP
 	var c := Player.new()
 	c.id = -1000 - _new_id()
 	c.owner_id = owner.id
+	c.team = owner.team
 	c.abilities = owner.abilities.duplicate()
-	c.scale = target.scale
 	c.target_scale = target.target_scale
-	c.pos = target.pos + Vector2(0, -target.radius() * 2.2)
-	c.vel = Vector2([-220.0, 220.0].pick_random(), -420.0)
+	c.normal = target.normal
 	c.buttons = 0xff
 	c.life = 14.0
 	c.shield_t = 0.4
+	target.scale *= 0.7
+	c.scale = target.scale
+	var middle := target.pos
+	var spread := target.radius() * 0.55
+	for half: Array in [[target, -1.0], [c, 1.0]]:
+		var p: Player = half[0]
+		p.pos = middle + side * spread * half[1]
+		p.vel = side * 260.0 * half[1] + up * 240.0
+		p.plat = null
 	players.append(c)
-	_event("copy", c.pos, 0)
+	_event("split", middle, [0, target.id, c.id])
 
 
-func _copy_entity(e: Entity) -> void:
-	if e.kind == Kind.TOTEM or e.kind == Kind.MARKER:
+func _split_entity(e: Entity) -> void:
+	if e.kind == Kind.TOTEM or e.kind == Kind.MARKER or entities.size() >= MAX_ENTITIES:
 		return
-	var copies := 1 if e.kind == Kind.HOLE or e.kind == Kind.COIL or e.kind == Kind.ENGINE else 3
-	if e.kind == Kind.BOULDER:
-		copies = 4
-	for i in copies:
-		if entities.size() >= MAX_ENTITIES:
-			break
-		var side := (i / 2 + 1) * (1.0 if i % 2 == 0 else -1.0)
-		var c := _add_entity(e.kind, e.owner, e.pos, e.radius)
-		c.power = e.power
-		c.age = e.age
-		c.mass = e.mass
-		c.phase = e.phase
-		c.vel = e.vel.rotated(side * 0.28)
-		if e.plat:
-			var tangent := e.plat.normal_at(e.pos).orthogonal()
-			c.pos = e.plat.snap(e.pos + tangent * side * 55.0, e.radius * 0.6)
-			c.plat = e.plat
-			if c.kind == Kind.SPIKE:
-				c.age = 0.0
-		else:
-			var across := e.vel.normalized().orthogonal() if e.vel.length() > 20.0 else Vector2.RIGHT
-			c.pos += across * side * e.radius * 1.6
-			if e.vel.length() < 60.0:
-				c.vel = across * side * 160.0
-		if e.kind == Kind.COIL and e.link == 0:
-			c.link = e.id
-			e.link = c.id
-	_event("copy", e.pos, 0)
+	var c := _add_entity(e.kind, e.owner, e.pos, e.radius)
+	c.power = e.power
+	c.age = e.age
+	c.mass = e.mass
+	c.timer = e.timer
+	c.phase = e.phase
+	c.vel = e.vel
+	if e.plat:
+		var tangent := e.plat.normal_at(e.pos).orthogonal()
+		var middle := e.pos
+		c.plat = e.plat
+		c.pos = e.plat.snap(middle + tangent * 28.0, e.radius * 0.6)
+		e.pos = e.plat.snap(middle - tangent * 28.0, e.radius * 0.6)
+		if c.kind == Kind.SPIKE:
+			c.age = 0.0
+	else:
+		# En vol, les deux moitiés divergent autour de la trajectoire d'origine.
+		var fast := e.vel.length() > 60.0
+		var across := e.vel.normalized().orthogonal() if fast else Vector2.RIGHT
+		for half: Array in [[e, -1.0], [c, 1.0]]:
+			var o: Entity = half[0]
+			o.pos += across * half[1] * e.radius * 0.8
+			o.vel += across * half[1] * (maxf(120.0, e.vel.length() * 0.16) if o.kind != Kind.HOLE else 420.0)
+	if e.kind == Kind.COIL and e.link == 0:
+		c.link = e.id
+		e.link = c.id
+	_event("split", e.pos.lerp(c.pos, 0.5), [1, e.id, c.id])
 
 
-func _copy_platform(pl: Platform, p: Player) -> void:
-	if platforms.size() >= 24:
+func _split_platform(pl: Platform, p: Player) -> void:
+	if platforms.size() >= MAX_ALL_PLATFORMS or pl.building:
 		return
-	var lift := pl.rad() * 2.0 + 110.0
-	var at := pl.pos + Vector2(0, -lift if pl.pos.y > 420.0 else lift)
-	var c := _add_platform(at, pl.half, pl.radius, pl.home_angle)
+	# Coupée en travers : chaque moitié occupe sa part, puis repousse l'autre en grandissant.
+	var dir := Vector2.from_angle(pl.angle)
+	var part := (pl.half * pl.scale + pl.rad()) * 0.5
+	var c := _add_platform(pl.pos + dir * part, pl.half, pl.radius, pl.home_angle, pl.tall)
+	c.angle = pl.angle
+	c.prev_angle = pl.angle
+	c.tilt = pl.tilt
 	c.spin = pl.spin
-	c.scale = 0.2
-	c.target_scale = pl.target_scale * 0.8
+	c.sway = pl.sway
+	c.period = pl.period
+	c.home = pl.home + dir * part
+	c.vel = pl.vel + dir * 200.0
+	c.scale = pl.scale * 0.5
+	c.target_scale = pl.target_scale
 	c.made_by = p.owner_id
-	_event("copy", at, 0)
+	for o in players:
+		if o.plat == pl and (o.pos - pl.pos).dot(dir) > 0.0:
+			o.plat = c
+	for e in entities:
+		if e.plat == pl and (e.pos - pl.pos).dot(dir) > 0.0:
+			e.plat = c
+	pl.pos -= dir * part
+	pl.prev = pl.pos
+	pl.home -= dir * part
+	pl.vel -= dir * 200.0
+	pl.scale *= 0.5
+	_event("split", (pl.pos + c.pos) * 0.5, [2, pl.id, c.id])
 
 
 # --- Objets ------------------------------------------------------------------
@@ -870,11 +1005,11 @@ func _attach(p: Player, kind: int, pos: Vector2, radius: float) -> Entity:
 	return e
 
 
-## Au-delà de count objets de ce type, le plus ancien disparaît.
+## Fait de la place pour un objet de plus sans dépasser count : les plus anciens disparaissent.
 func _limit(owner: int, kind: int, count: int) -> void:
 	var mine := entities.filter(func(e: Entity) -> bool: return e.kind == kind and e.owner == owner and not e.dead)
-	if mine.size() >= count:
-		mine[0].dead = true
+	for i in mine.size() - count + 1:
+		mine[i].dead = true
 
 
 func _find_totem(id: int) -> Entity:
@@ -907,15 +1042,10 @@ func _place_coil(p: Player) -> void:
 		partner.link = coil.id
 
 
-func _place_spike(p: Player, dir: Vector2) -> void:
+## La pointe traverse la plateforme et sort toujours de l'autre côté.
+func _place_spike(p: Player) -> void:
 	var pl := p.plat
-	var tangent := p.normal.orthogonal()
-	var at: Vector2
-	if dir.dot(p.normal) < -0.55:
-		# Vers le sol : la pointe traverse et sort de l'autre côté.
-		at = pl.snap(pl.axis_point(p.pos) - p.normal * 10.0, 0.0)
-	else:
-		at = pl.snap(p.pos + tangent * signf(dir.dot(tangent)) * (p.radius() + 52.0), 0.0)
+	var at := pl.opposite(p.pos, p.normal)
 	var e := _attach(p, Kind.SPIKE, at, 4.0)
 	e.vel = pl.normal_at(at + pl.normal_at(at))
 
@@ -965,14 +1095,14 @@ func _step_entity(e: Entity) -> void:
 	if e.plat and not e.plat.solid():
 		e.plat = null
 	if e.holder:
-		if e.kind == Kind.GRENADE and e.age > 3.0:
+		if e.kind == Kind.GRENADE and e.age > FUSE:
 			_ignite(e, e.owner)
 		return
 	match e.kind:
 		Kind.GRENADE:
 			_step_ball(e, 1300.0, 0.5)
 			var close := _player_hit(e, 0.35)
-			if e.age > 3.0 or (close and close.owner_id != e.owner):
+			if e.age > FUSE or (close and close.owner_id != e.owner):
 				_ignite(e, e.owner)
 		Kind.SMOKE:
 			e.vel.y += 1300.0 * DT
@@ -1005,7 +1135,7 @@ func _step_entity(e: Entity) -> void:
 			_step_spike(e)
 		Kind.COIL:
 			_step_coil(e)
-	if e.pos.y > water + 30.0 or e.pos.x < -400.0 or e.pos.x > WORLD.x + 400.0 or e.pos.y < -1500.0:
+	if (e.pos.y > water + 30.0 and e.kind != Kind.HOLE) or e.pos.y < -1500.0 or absf(e.pos.x - WORLD.x / 2) > WORLD.x / 2 + OUT_SIDE + e.radius:
 		e.dead = true
 
 
@@ -1084,7 +1214,7 @@ func _step_mine(e: Entity) -> void:
 				e.pos = pl.snap(e.pos, e.radius)
 				e.vel = e.vel.bounce(pl.normal_at(e.pos)) * 0.5
 			if e.age > MINE_ARM:
-				var near := _closest_player(e.pos)
+				var near := _closest_player(e)
 				if near and near.pos.distance_to(e.pos) < MINE_RANGE * e.power + near.radius():
 					e.phase = 1
 					e.timer = 0.36
@@ -1095,7 +1225,7 @@ func _step_mine(e: Entity) -> void:
 				e.phase = 2
 				e.timer = 0.75
 		2:
-			var prey := _closest_player(e.pos)
+			var prey := _closest_player(e)
 			if prey:
 				e.vel = e.vel.lerp((prey.pos - e.pos).normalized() * 760.0, 0.16)
 			e.pos += e.vel * DT
@@ -1108,7 +1238,7 @@ func _step_boulder(e: Entity) -> void:
 	var speed := e.vel.length()
 	_step_ball(e, 1700.0, 0.42)
 	for p: Player in players.duplicate():
-		if not p.present() or (p.owner_id == e.owner and e.age < 0.35):
+		if not p.present() or (p.owner_id == e.owner and e.age < 0.35) or spares(e.owner, p):
 			continue
 		var d := p.pos - e.pos
 		if d.length() > p.radius() + e.radius:
@@ -1127,6 +1257,7 @@ func _open_smoke(e: Entity) -> void:
 	if e.dead:
 		return
 	e.dead = true
+	_limit(e.owner, Kind.CLOUD, MAX_CLOUDS - 8)
 	_event("smoke", e.pos, 0)
 	for i in 9:
 		if entities.size() >= MAX_ENTITIES:
@@ -1134,7 +1265,7 @@ func _open_smoke(e: Entity) -> void:
 		var c := _add_entity(Kind.CLOUD, e.owner, e.pos, 46.0 * e.power)
 		c.power = e.power
 		c.vel = Vector2.from_angle(i * TAU / 8.0 + 0.3) * (260.0 * e.power if i < 8 else 0.0) + e.vel * 0.12
-		c.timer = randf_range(7.0, 9.0)
+		c.timer = SMOKE_TIME * randf_range(0.9, 1.1)
 
 
 func _step_cloud(e: Entity) -> void:
@@ -1145,6 +1276,9 @@ func _step_cloud(e: Entity) -> void:
 		e.dead = true
 		if e.phase == 1:
 			_explode(e.pos, 72.0 * e.power, e.owner, Abilities.SMOKE)
+	elif e.phase == 0 and e.timer < 1.5:
+		# Se dissipe au lieu de disparaître d'un coup.
+		e.radius *= 0.98
 
 
 func _step_engine(e: Entity) -> void:
@@ -1159,6 +1293,7 @@ func _step_engine(e: Entity) -> void:
 	e.vel = thrust
 	var force := smoothstep(0.0, 0.5, e.age) * smoothstep(ENGINE_TIME, ENGINE_TIME - 0.8, e.age) * e.power
 	var pl := e.plat
+	pl.blame(e.owner)
 	pl.push(e.pos, thrust * 1400.0 * force * DT)
 	pl.shift_home(thrust * 85.0 * force * DT)
 	pl.home_angle += (e.pos - pl.pos).cross(thrust) / (pl.half * pl.scale + pl.rad()) * 0.35 * force * DT
@@ -1211,7 +1346,7 @@ func _step_hook(e: Entity) -> void:
 		return
 	e.pos += e.vel * DT
 	for p in players:
-		if p.present() and p.owner_id != e.owner and p.pos.distance_to(e.pos) < p.radius() + 14.0:
+		if p.present() and p.owner_id != e.owner and not spares(e.owner, p) and p.pos.distance_to(e.pos) < p.radius() + 14.0:
 			e.victim = p
 	e.plat = _platform_hit(e)
 	if e.plat or e.victim:
@@ -1225,29 +1360,32 @@ func _step_hook(e: Entity) -> void:
 		e.dead = true
 
 
+## Permanent. Tout ce qu'il mange l'alourdit : son rayon, sa portée et sa force
+## grandissent ensemble.
 func _step_hole(e: Entity) -> void:
 	e.vel *= 0.97
 	e.pos += e.vel * DT
-	e.radius = 26.0 * sqrt(e.mass / 15.0)
-	if e.age > 7.0:
+	e.radius = 26.0 * sqrt(e.mass / HOLE_MASS)
+	if e.mass < 4.0:
 		e.dead = true
 		_event("fizzle", e.pos, 0)
 		return
 	if e.age < 0.7:
 		return
-	var reach := HOLE_RANGE * clampf(sqrt(e.mass / 15.0), 0.6, 1.8)
+	var force := sqrt(e.mass / HOLE_MASS)
+	var reach := HOLE_RANGE * force
 	for p: Player in players.duplicate():
-		if not p.present():
+		if not p.present() or spares(e.owner, p):
 			continue
 		var d := e.pos - p.pos
 		if d.length() < e.radius + p.radius() * 0.4:
 			kill(p, e.owner, Abilities.BLACK_HOLE, true)
-			e.mass = minf(e.mass + 6.0, 90.0)
+			e.mass += 6.0 * maxf(0.5, p.scale)
 		elif d.length() < reach and p.act != Abilities.DASH and p.act != Abilities.PLATFORM:
-			if p.plat and d.length() < 190.0:
+			if p.plat and d.length() < 190.0 * force:
 				p.plat = null
 			if not p.plat:
-				_shove(p, d.normalized() * lerpf(3600.0, 700.0, d.length() / reach) * DT, e.owner)
+				_shove(p, d.normalized() * lerpf(3600.0, 700.0, d.length() / reach) * force * DT, e.owner)
 	for o in entities:
 		if o == e or not o.active() or o.holder or o.plat:
 			continue
@@ -1255,20 +1393,29 @@ func _step_hole(e: Entity) -> void:
 		if d.length() > reach:
 			continue
 		if o.kind == Kind.HOLE:
-			o.vel += d.normalized() * 260.0 * DT
+			o.vel += d.normalized() * 260.0 * force * DT
 			if e.mass >= o.mass and d.length() < e.radius + o.radius and o.age > 0.7:
 				o.dead = true
-				e.mass = minf(e.mass + o.mass, 90.0)
-				e.age = 1.0
+				e.mass += o.mass
 				_event("merge", e.pos, 0)
 		else:
-			o.vel += d.normalized() * 3000.0 * DT
+			o.vel += d.normalized() * 3000.0 * force * DT
 			if d.length() < e.radius:
 				o.dead = true
-				e.mass = minf(e.mass + 2.0, 90.0)
+				e.mass += 0.5 if o.kind == Kind.CLOUD else 2.0
 	for pl in platforms:
-		if pl.solid() and pl.distance(e.pos) < reach * 0.6:
-			pl.vel += (e.pos - pl.pos).normalized() * 500.0 * DT
+		if not pl.solid():
+			continue
+		var d := pl.distance(e.pos)
+		if d < e.radius * 0.5:
+			pl.eater = e
+			e.mass += pl.area() / 2500.0
+			_event("devour", e.pos, e.radius)
+		elif d < reach * 0.75:
+			var pull := (e.pos - pl.pos).normalized() * lerpf(1.0, 0.15, maxf(d, 0.0) / (reach * 0.75)) * force
+			pl.vel += pull * 420.0 * DT
+			pl.shift_home(pull * 26.0 * DT)
+			pl.blame(e.owner)
 
 
 func _step_modifier() -> void:
@@ -1291,15 +1438,16 @@ func _platform_hit(e: Entity) -> Platform:
 ## Le tireur est épargné pendant grace secondes, plus ensuite.
 func _player_hit(e: Entity, grace: float) -> Player:
 	for p in players:
-		if p.present() and (p.owner_id != e.owner or e.age > grace) \
+		if p.present() and (p.owner_id != e.owner or e.age > grace) and not spares(e.owner, p) \
 				and p.pos.distance_to(e.pos) < p.radius() + e.radius:
 			return p
 	return null
 
 
-func _closest_player(pos: Vector2) -> Player:
+func _closest_player(e: Entity) -> Player:
 	var best: Player = null
 	for p in players:
-		if p.present() and (best == null or pos.distance_squared_to(p.pos) < pos.distance_squared_to(best.pos)):
+		if p.present() and not spares(e.owner, p) \
+				and (best == null or e.pos.distance_squared_to(p.pos) < e.pos.distance_squared_to(best.pos)):
 			best = p
 	return best

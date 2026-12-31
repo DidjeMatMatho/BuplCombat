@@ -17,7 +17,7 @@ const Sim = preload("res://game/sim.gd")
 const Snapshot = preload("res://game/snapshot.gd")
 
 const PORT := 42420
-const VERSION := 2              ## À augmenter dès que le protocole ou les règles changent.
+const VERSION := 3              ## À augmenter dès que le protocole ou les règles changent.
 const MAX_PLAYERS := 12
 const INTERMISSION := 10.0
 const END_DELAY := 2.2          ## Laisse voir la dernière mort (et les égalités).
@@ -33,12 +33,18 @@ const COLORS: Array[Color] = [
 	Color("93ad3e"), Color("f2ede0"), Color("94613f"), Color("565a66"),
 ]
 
+## Équipes : nom, puis couleur commune déclinée pour chaque membre.
+const TEAMS: Array[Dictionary] = [
+	{"name": "Les Rouges", "color": Color("d2453b")}, {"name": "Les Bleus", "color": Color("3f74c4")},
+	{"name": "Les Verts", "color": Color("5f9e3f")}, {"name": "Les Jaunes", "color": Color("ecb935")},
+]
+
 enum Phase { NONE, LOBBY, PLAYING, INTERMISSION }
 
 var discovery: Discovery
-var players := {}               ## id -> {"name", "color", "hat", "abilities", "score", "kills", "deaths", "bot"}
+var players := {}               ## id -> {"name", "color", "hat", "abilities", "score", "kills", "deaths", "bot", "team"}
 var phase := Phase.NONE
-var phase_info := {}            ## "round", "mod", "winner", "champion", "target", "ends_in"
+var phase_info := {}            ## "round", "mod", "winner", "champion", "team", "target", "ends_in"
 var my_name := "Joueur"
 var my_abilities: Array[int] = Abilities.DEFAULT.duplicate()
 var my_hat := 0
@@ -46,6 +52,8 @@ var my_color := -1              ## Couleur souhaitée, -1 : la première libre.
 var target_score := 5
 var chaos := 1                  ## Manches spéciales : 0 jamais, 1 parfois, 2 toujours.
 var bot_level := 1
+var team_count := 0             ## 0 : chacun pour soi, sinon 2 à 4 équipes.
+var friendly_fire := false      ## Dégâts entre coéquipiers.
 
 # Réservé à l'hôte
 var _sim: Sim = null
@@ -56,6 +64,7 @@ var _round := 0
 var _timer := 0.0
 var _last_map := -1
 var _last_mod := 0
+var _team_scores: Array[int] = [0, 0, 0, 0]
 var _slow := 0                  ## Ralenti sur la dernière mort.
 
 
@@ -114,6 +123,8 @@ func leave(reason := "") -> void:
 	_sim = null
 	phase = Phase.NONE
 	phase_info = {}
+	team_count = 0
+	friendly_fire = false
 	session_ended.emit(reason)
 
 
@@ -155,7 +166,7 @@ func _add_player(id: int, player_name: String, abilities: Array, bot: bool, look
 	players[id] = {
 		"name": clean if clean else "Joueur", "color": color,
 		"hat": _valid_hat(look[0] if look.size() == 2 else 0), "kills": 0, "deaths": 0,
-		"abilities": Abilities.sanitize(abilities), "score": 0, "bot": bot,
+		"abilities": Abilities.sanitize(abilities), "score": _team_scores[_smallest_team()] if team_count else 0, "bot": bot, "team": _smallest_team(),
 	}
 	_broadcast_players()
 
@@ -206,13 +217,15 @@ func _store_abilities(id: int, ids: Array) -> void:
 
 
 func _broadcast_players() -> void:
-	_sync_players.rpc(players)
+	_sync_players.rpc(players, team_count, friendly_fire)
 	players_changed.emit()
 
 
 @rpc("authority", "call_remote", "reliable")
-func _sync_players(data: Dictionary) -> void:
+func _sync_players(data: Dictionary, team_total: int, hurt_allies: bool) -> void:
 	players = data
+	team_count = team_total
+	friendly_fire = hurt_allies
 	players_changed.emit()
 
 
@@ -225,6 +238,7 @@ func start_match() -> void:
 		p["score"] = 0
 		p["kills"] = 0
 		p["deaths"] = 0
+	_team_scores.fill(0)
 	_round = 0
 	_broadcast_players()
 	_start_round()
@@ -244,7 +258,7 @@ func _start_round() -> void:
 		players[id]["abilities"] = Abilities.random_set()
 	var roster := []
 	for id: int in players:
-		roster.append({"id": id, "abilities": players[id]["abilities"]})
+		roster.append({"id": id, "abilities": players[id]["abilities"], "team": team_of(id)})
 	_inputs.clear()
 	_sim = Sim.new()
 	var mod := 0
@@ -253,6 +267,7 @@ func _start_round() -> void:
 		mods.erase(_last_mod)
 		mod = mods.pick_random()
 		_last_mod = mod
+	_sim.friendly_fire = friendly_fire
 	_sim.setup(_last_map, roster, mod)
 	_slow = 0
 	_timer = END_DELAY
@@ -269,15 +284,15 @@ func _physics_process(delta: float) -> void:
 			_timer -= delta
 			if _timer <= 0.0:
 				if phase_info["champion"] != 0:
-					_set_phase(Phase.LOBBY, {"champion": phase_info["champion"]})
+					_set_phase(Phase.LOBBY, {"champion": phase_info["champion"], "team": phase_info["team"]})
 				else:
 					_start_round()
 
 
 func _tick_round(delta: float) -> void:
 	# Une image sur trois une fois la manche jouée : ralenti sur la dernière mort.
-	var survivors_needed := 1 if players_at_start() > 1 else 0
-	var over := _sim.alive_players().size() <= survivors_needed
+	var survivors_needed := 1 if sides_at_start() > 1 else 0
+	var over := _sim.sides_left() <= survivors_needed
 	if over:
 		_timer -= delta
 		if _timer <= 0.0:
@@ -309,9 +324,15 @@ func _end_round() -> void:
 		if players.has(p.id):
 			players[p.id]["kills"] += _sim.kills.get(p.id, 0)
 			players[p.id]["deaths"] += 0 if p.alive else 1
-	if players_at_start() > 1 and alive.size() == 1 and players.has(alive[0].id):
+	var team := -1
+	if sides_at_start() > 1 and _sim.sides_left() == 1 and players.has(alive[0].id):
 		winner = alive[0].id
-		players[winner]["score"] += 1
+		team = alive[0].team
+		if team >= 0:
+			_team_scores[team] += 1
+			_share_scores()
+		else:
+			players[winner]["score"] += 1
 		if players[winner]["score"] >= target_score:
 			champion = winner
 	_sim = null
@@ -319,7 +340,7 @@ func _end_round() -> void:
 	_broadcast_players()
 	_set_phase(Phase.INTERMISSION, {
 		"round": _round, "target": target_score, "winner": winner,
-		"champion": champion, "ends_in": INTERMISSION,
+		"champion": champion, "team": team, "ends_in": INTERMISSION,
 	})
 
 
@@ -339,17 +360,18 @@ func _sync_phase(new_phase: int, info: Dictionary) -> void:
 
 # --- Flux temps réel ---------------------------------------------------------
 
-func send_input(move: Vector2, aim: float, buttons: int) -> void:
+## reach : distance entre le joueur et le curseur.
+func send_input(move: Vector2, aim: float, reach: float, buttons: int) -> void:
 	if is_host():
-		_inputs[1] = {"move": move, "aim": aim, "buttons": buttons}
+		_inputs[1] = {"move": move, "aim": aim, "reach": reach, "buttons": buttons}
 	else:
-		_receive_input.rpc_id(1, move, aim, buttons)
+		_receive_input.rpc_id(1, move, aim, reach, buttons)
 
 
 @rpc("any_peer", "call_remote", "unreliable_ordered", 1)
-func _receive_input(move: Vector2, aim: float, buttons: int) -> void:
-	if multiplayer.is_server() and move.is_finite() and is_finite(aim):
-		_inputs[multiplayer.get_remote_sender_id()] = {"move": move, "aim": aim, "buttons": buttons}
+func _receive_input(move: Vector2, aim: float, reach: float, buttons: int) -> void:
+	if multiplayer.is_server() and move.is_finite() and is_finite(aim) and is_finite(reach):
+		_inputs[multiplayer.get_remote_sender_id()] = {"move": move, "aim": aim, "reach": clampf(reach, 0.0, 4000.0), "buttons": buttons}
 
 
 @rpc("authority", "call_remote", "unreliable_ordered", 2)
@@ -362,9 +384,100 @@ func _sync_events(events: Array) -> void:
 	events_received.emit(events)
 
 
-## Seul dans la partie, on joue jusqu'à sa propre mort (entraînement).
-func players_at_start() -> int:
-	return _sim.players.filter(func(p: Sim.Player) -> bool: return not p.is_clone()).size() if _sim else 0
+## Seul dans la partie (ou tous dans la même équipe), on joue jusqu'à la dernière mort.
+func sides_at_start() -> int:
+	if not _sim:
+		return 0
+	var seen := {}
+	for p in _sim.players:
+		if not p.is_clone():
+			seen[Vector2i(0, p.team) if p.team >= 0 else Vector2i(1, p.id)] = true
+	return seen.size()
+
+
+# --- Équipes -----------------------------------------------------------------
+
+## Équipe du joueur, ou -1 quand chacun joue pour soi.
+func team_of(id: int) -> int:
+	return players[id].get("team", 0) if team_count and players.has(id) else -1
+
+
+## Couleur affichée : la sienne, ou une nuance de celle de son équipe.
+func color_of(id: int) -> Color:
+	if not players.has(id):
+		return Color.GRAY
+	var team := team_of(id)
+	if team < 0:
+		return COLORS[players[id]["color"]]
+	var rank := 0
+	for other: int in players:
+		if other == id:
+			break
+		rank += 1 if players[other]["team"] == team else 0
+	var base: Color = TEAMS[team]["color"]
+	return [base, base.lightened(0.28), base.darkened(0.22), base.lightened(0.48), base.darkened(0.38), base.lightened(0.14)][rank % 6]
+
+
+## Vrai si la victoire annoncée par phase_info (clé "winner" ou "champion") est la sienne.
+func shares_win(id: int, key: String) -> bool:
+	var who: int = phase_info.get(key, 0)
+	if who == 0 or not players.has(id):
+		return false
+	var team: int = phase_info.get("team", -1)
+	return id == who or (team >= 0 and team_of(id) == team)
+
+
+func _smallest_team() -> int:
+	var sizes: Array[int] = []
+	for t in maxi(1, team_count):
+		sizes.append(players.values().filter(func(p: Dictionary) -> bool: return p.get("team", 0) == t).size())
+	return sizes.find(sizes.min())
+
+
+## Change le mode (hôte) et répartit tout le monde, humains d'abord.
+func set_team_count(count: int) -> void:
+	if not is_host() or phase != Phase.LOBBY:
+		return
+	team_count = count
+	_team_scores.fill(0)
+	var ids := players.keys()
+	ids.sort_custom(func(a: int, b: int) -> bool: return not players[a]["bot"] and players[b]["bot"])
+	for i in ids.size():
+		players[ids[i]]["team"] = i % maxi(1, count)
+	_broadcast_players()
+
+
+func set_friendly_fire(on: bool) -> void:
+	if is_host():
+		friendly_fire = on
+		_broadcast_players()
+
+
+## Passe un joueur dans l'équipe suivante. Chacun peut se déplacer, l'hôte déplace tout le monde.
+func next_team(id: int) -> void:
+	if is_host():
+		_store_team(id)
+	elif id == my_id():
+		_send_next_team.rpc_id(1)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _send_next_team() -> void:
+	if multiplayer.is_server():
+		_store_team(multiplayer.get_remote_sender_id())
+
+
+func _store_team(id: int) -> void:
+	if team_count and phase != Phase.PLAYING and players.has(id):
+		players[id]["team"] = (players[id]["team"] + 1) % team_count
+		_share_scores()
+		_broadcast_players()
+
+
+## En équipes, chacun affiche le score de son équipe.
+func _share_scores() -> void:
+	for p: Dictionary in players.values():
+		p["score"] = _team_scores[p["team"]]
 
 
 # --- Apparence ---------------------------------------------------------------

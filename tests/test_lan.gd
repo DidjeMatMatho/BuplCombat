@@ -59,7 +59,7 @@ func _physics_process(delta: float) -> bool:
 	if _net.phase == _net.Phase.PLAYING:
 		# Va-et-vient avec sauts et tirs, différent pour chaque joueur.
 		var s := _t + float(_net.my_id() % 7)
-		_net.send_input(Vector2(signf(sin(s * 2.0)), 0), s * 1.7, 1 << (int(s * 5.0) % 4))
+		_net.send_input(Vector2(signf(sin(s * 2.0)), 0), s * 1.7, 300.0, 1 << (int(s * 5.0) % 4))
 	return false
 
 

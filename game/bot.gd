@@ -8,7 +8,7 @@ const Sim = preload("res://game/sim.gd")
 const HOLD := {
 	Abilities.GRENADE: 0.45, Abilities.BOW: 0.4, Abilities.BLINK_GUN: 0.35, Abilities.GROWTH: 0.3,
 	Abilities.SHRINK: 0.35, Abilities.SMOKE: 0.4, Abilities.DUPLICATOR: 0.3, Abilities.MISSILE: 1.6,
-	Abilities.TIME_STOP: 9.3, Abilities.PLATFORM: 1.2, Abilities.ROLL: 1.1, Abilities.METEOR: 0.7,
+	Abilities.TIME_STOP: 9.3, Abilities.PLATFORM: 1.8, Abilities.ROLL: 1.1, Abilities.METEOR: 0.7,
 	Abilities.THROW: 0.5, Abilities.PUSH: 0.9, Abilities.DRILL: 1.1, Abilities.GRAPPLE: 0.7,
 	Abilities.BEAM: 2.6, Abilities.MAGNET: 1.3,
 }
@@ -51,6 +51,12 @@ func think(sim: Sim, me: Sim.Player) -> Dictionary:
 			_move.x = clampf((refuge.pos.x - me.pos.x) / 40.0, -1.0, 1.0)
 		if me.plat and me.normal.y < -0.3 and _jump_t <= 0.0:
 			_jump_t = 0.3
+	# Un trou noir ne pardonne pas : on s'en éloigne en priorité.
+	for e in sim.entities:
+		if e.kind == Sim.Kind.HOLE and e.pos.distance_to(me.pos) < Sim.HOLE_RANGE * 0.9 * e.radius / 26.0:
+			_move.x = 1.0 if me.pos.x > e.pos.x else -1.0
+			if me.plat and me.normal.y < -0.3 and _jump_t <= 0.0 and randf() < 0.05:
+				_jump_t = 0.3
 	# Sous une plateforme, remonter plutôt que sauter dans le vide.
 	if me.plat and me.normal.y > -0.2:
 		_jump_t = 0.0
@@ -60,9 +66,12 @@ func think(sim: Sim, me: Sim.Player) -> Dictionary:
 		buttons |= Sim.BTN_JUMP
 
 	var aim := me.aim
+	var reach := 300.0
 	if target:
-		aim = (target.pos + Vector2(0, -20) - me.pos).angle() + _aim_error
-	return {"move": _move, "aim": aim, "buttons": buttons}
+		var to := target.pos + Vector2(0, -20) - me.pos
+		aim = to.angle() + _aim_error
+		reach = to.length()
+	return {"move": _move, "aim": aim, "reach": reach, "buttons": buttons}
 
 
 func _use(me: Sim.Player, slot: int, target: Sim.Player) -> void:
