@@ -172,6 +172,15 @@ func _anim_of(id: int) -> Dictionary:
 	return _anim[id]
 
 
+## Sens de la tête (visage et chapeau). En l'air elle se penche un peu, sans jamais
+## basculer d'un coup quand la vitesse change de sens.
+func _turn_head(p: Dictionary, a: Dictionary, grounded: bool, delta: float) -> void:
+	var target: float = p["normal"]
+	if not grounded:
+		target = -PI / 2 + clampf((a["vel"] as Vector2).x / 2200.0, -0.35, 0.35)
+	a["head"] = lerp_angle(a.get("head", target), target, 1.0 - exp(-(40.0 if grounded else 12.0) * delta))
+
+
 func _animate(delta: float) -> void:
 	var beams := 0.0
 	var drills := 0.0
@@ -185,6 +194,7 @@ func _animate(delta: float) -> void:
 			a["ground"] = grounded
 		a["speed"] += (-a["squash"] * 320.0 - a["speed"] * 14.0) * delta
 		a["squash"] = clampf(a["squash"] + a["speed"] * delta, -0.4, 0.4)
+		_turn_head(p, a, grounded, delta)
 		a["blink"] -= delta
 		if a["blink"] < -0.12:
 			a["blink"] = randf_range(1.5, 5.0)
@@ -482,7 +492,8 @@ func _draw_crown(at: Vector2, alpha: float) -> void:
 
 
 func _draw_slime(p: Dictionary, c: Vector2, r: float, color: Color, look: Vector2, alpha: float, a: Dictionary, owner: int) -> void:
-	var up := Vector2.from_angle(p["normal"])
+	var up := Vector2.from_angle(a.get("head", p["normal"]))
+	var head := up
 	var grounded: bool = p["flags"] & Snapshot.GROUNDED != 0
 	var act: int = p["act"]
 	var squash: float = a["squash"]
@@ -492,6 +503,7 @@ func _draw_slime(p: Dictionary, c: Vector2, r: float, color: Color, look: Vector
 	var wobble := 0.0
 	if act == Abilities.ROLL:
 		up = Vector2.from_angle(a["spin"] - PI / 2)
+		head = up
 		wide = 1.0
 		tall = 1.0
 		grounded = false
@@ -529,10 +541,13 @@ func _draw_slime(p: Dictionary, c: Vector2, r: float, color: Color, look: Vector
 		lit.append(c + shift + (right * x + up * y) * r * ripple * 0.86)
 	Ink.shape(self, pts, Color(color.darkened(0.2), alpha), 3.6 * clampf(p["scale"], 0.7, 1.5))
 	draw_colored_polygon(lit, Color(color, alpha))
-	_draw_face(p, c, r, up, right, look, alpha, a, owner)
+	# Le corps s'étire selon la vitesse ; la tête, elle, reste en haut.
+	right = Vector2(-head.y, head.x)
+	_draw_face(p, c, r, head, right, look, alpha, a, owner)
 	if Net.players.has(owner):
 		var facing := 1.0 if look.dot(right) >= 0.0 else -1.0
-		Hats.draw(self, Net.players[owner]["hat"], c + up * r * (0.86 * tall), up, r, facing, _clock, alpha)
+		var top := 1.0 / Vector2(head.dot(up) / tall, head.cross(up) / wide).length()
+		Hats.draw(self, Net.players[owner]["hat"], c + head * r * (0.86 * top), head, r, facing, _clock, alpha)
 
 
 func _draw_face(p: Dictionary, c: Vector2, r: float, up: Vector2, right: Vector2, look: Vector2, alpha: float, a: Dictionary, owner: int) -> void:

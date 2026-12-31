@@ -27,9 +27,18 @@ vec2 shake(vec2 p) {
 	return (rest * still + (bump(p, pose * 17.3) - rest) * moving) * 5.2;
 }
 "
-## Déplace les points du dessin, dans le repère de l'objet : rien ne ondule quand il avance.
+## Déplace les points du dessin, dans le repère de l'objet : rien n'ondule quand il avance.
 const POINTS := "shader_type canvas_item;" + NOISE + "
 void vertex() { VERTEX += shake(VERTEX); }
+"
+## Pour les slimes et les effets. Certains morceaux (chapeaux, bulles) sont dessinés à
+## leur propre échelle : le décalage est donc calculé en pixels puis ramené à la leur.
+const ACTORS := "shader_type canvas_item;" + NOISE + "
+void vertex() {
+	mat2 turn = mat2(MODEL_MATRIX[0].xy, MODEL_MATRIX[1].xy);
+	vec2 at = (MODEL_MATRIX * vec4(VERTEX, 0.0, 1.0)).xy;
+	if (abs(determinant(turn)) > 0.0001) { VERTEX += inverse(turn) * shake(at); }
+}
 "
 ## Déforme ce qui est déjà peint derrière.
 const SCREEN := "shader_type canvas_item;" + NOISE + "
@@ -43,7 +52,7 @@ void fragment() {
 "
 
 var ground := _material(POINTS, 1.0)
-var actors := _material(POINTS, 0.0)
+var actors := _material(ACTORS, 0.0)
 var backdrop := _material(SCREEN, 1.0)
 var _clock := 0.0
 
