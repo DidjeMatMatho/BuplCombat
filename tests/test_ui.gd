@@ -32,7 +32,7 @@ func _go() -> void:
 	var o = main._options
 	main._open_options(main._menu)
 	check("options ouvertes depuis le menu", o.visible and not main._menu.visible)
-	o._show_page(2)
+	o._show_page(3)
 	o._listen("jump", false)
 	key(KEY_K); await process_frame; await process_frame
 	check("saut réassigné sur K (%s)" % st.bind_name("jump", false), st.bind_name("jump", false) == "K")
@@ -50,6 +50,10 @@ func _go() -> void:
 	check("retour aux touches par défaut", st.bind_name("jump", false) == "Espace")
 	st.set_value("master", 0.5); st.set_value("music", 0.0)
 	check("volumes appliqués", absf(AudioServer.get_bus_volume_linear(0) - pow(0.5, 1.5)) < 0.02 and (AudioServer.is_bus_mute(AudioServer.get_bus_index("Musique")) or AudioServer.get_bus_volume_linear(AudioServer.get_bus_index("Musique")) < 0.01))
+	for preset: String in o.Boil.PRESETS:
+		for k: String in o.Boil.PRESETS[preset]: st.set_value(k, o.Boil.PRESETS[preset][k])
+		await process_frame
+		check("mouvement « %s » appliqué" % preset, is_equal_approx(main._view._boil.ground.get_shader_parameter("moving"), st.get_value("boil_ground")))
 	st.set_value("fps", 60)
 	check("limite d'images appliquée", Engine.max_fps == 60)
 	key(KEY_ESCAPE); await process_frame; await process_frame
@@ -58,6 +62,24 @@ func _go() -> void:
 	main._host()
 	net.add_bot()
 	await process_frame
+	for i in 3: await process_frame
+	var lobby = main._lobby
+	var pick = lobby._picker
+	var spot: Vector2 = pick._cards[1].global_position
+	var steady := true
+	var long := []
+	for id in pick.Abilities.LIST.size():
+		pick._describe(id)
+		for i in 2: await process_frame
+		steady = steady and pick._cards[1].global_position == spot
+		if pick._desc.get_line_count() > 2: long.append(pick._name.text)
+	check("survoler un pouvoir ne décale rien", steady)
+	check("descriptions sur deux lignes au plus %s" % [long], long.is_empty())
+	for hat in lobby._look.Hats.LIST.size():
+		lobby._look.show_look(hat, 0)
+		for i in 2: await process_frame
+		steady = steady and pick._cards[1].global_position == spot
+	check("changer de chapeau ne décale rien", steady)
 	main._open_options(main._lobby)
 	net.start_match()
 	await process_frame

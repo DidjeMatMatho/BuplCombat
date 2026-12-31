@@ -15,6 +15,7 @@ var _clouds: Array[Node2D] = []
 var _far: Node2D
 var _near: Node2D
 var _air: Node2D
+var _paper: ColorRect          ## Rend irrégulier le trait de tout le décor.
 var _wheel: Node2D              ## Seul élément mobile : les ailes du moulin.
 var _motes: Array[Dictionary] = []
 
@@ -27,8 +28,13 @@ func _ready() -> void:
 	_wheel = _layer(_draw_wheel)
 	_near = _layer(_draw_near)
 	_air = _layer(_draw_air)
+	_paper = ColorRect.new()
+	_paper.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_paper.position = Vector2(-250, -250)
+	_paper.size = SIZE + Vector2(500, 500)
+	add_child(_paper)
 	Settings.changed.connect(func(key: String) -> void:
-		if key == "quality":
+		if key in ["quality", "decor_motion"]:
 			_repaint())
 	set_theme_name("prairie")
 
@@ -56,23 +62,34 @@ func set_theme_name(theme_name: String) -> void:
 
 
 func _repaint() -> void:
-	for c: Node2D in get_children():
+	for c: CanvasItem in get_children():
 		c.queue_redraw()
 	for c in _clouds:
 		c.visible = _name in ["prairie", "couchant", "foret", "temple", "banquise", "crepuscule"]
 	_wheel.visible = _name == "crepuscule"
-	_air.visible = Settings.quality() > 0
+	# Des flocons immobiles en l'air seraient étranges : on les retire.
+	_air.visible = Settings.quality() > 0 and Settings.get_value("decor_motion") > 0.0
+	_paper.visible = Settings.quality() > 0
+
+
+func set_boil(material_: ShaderMaterial) -> void:
+	_paper.material = material_
 
 
 func _process(delta: float) -> void:
+	var life: float = Settings.get_value("decor_motion")
+	delta *= life
 	_clock += delta
 	for i in _clouds.size():
 		_clouds[i].position = Vector2(fposmod([300.0, 1010.0, 1720.0][i] + _clock * (3.0 + i), SIZE.x + 700.0) - 350.0, [190.0, 330.0, 130.0][i])
-	_far.position = -offset * 0.012
-	_near.position = -offset * 0.026
+	_far.position = -offset * 0.012 * life
+	_near.position = -offset * 0.026 * life
+	if _paper.material:
+		# Le bruit suit le relief : il ne glisse pas dessus.
+		(_paper.material as ShaderMaterial).set_shader_parameter("slide", _far.position + Vector2(250, 250))
 	_wheel.position = Vector2(1432, 508) + _far.position
 	_wheel.rotation = _clock * 0.25
-	if _motes.is_empty():
+	if _motes.is_empty() or not _air.visible:
 		return
 	var fall: Vector2 = {"neige": Vector2(-24, 74), "feuilles": Vector2(-70, 62), "braises": Vector2(14, -84)}[_theme["air"]]
 	for m in _motes:

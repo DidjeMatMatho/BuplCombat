@@ -3,14 +3,17 @@ extends HBoxContainer
 
 signal closed
 
+const Boil = preload("res://game/boil.gd")
+const Preview = preload("res://ui/motion_preview.gd")
 const Style = preload("res://ui/style.gd")
-const PAGES: Array[String] = ["Son", "Image", "Commandes", "Jeu"]
+const PAGES: Array[String] = ["Son", "Image", "Mouvement", "Commandes", "Jeu"]
 
 var _tabs: Array[Button] = []
 var _pages: Array[Control] = []
 var _bind_buttons := {}         ## [action, manette] -> bouton
 var _waiting: Array = []        ## [action, manette] en attente d'une touche.
 var _hint: Label
+var _preview: Preview
 var _skip_frame := false
 
 
@@ -30,14 +33,17 @@ func _init() -> void:
 		_tabs.append(b)
 		var page := VBoxContainer.new()
 		page.size_flags_vertical = Control.SIZE_EXPAND_FILL
-		page.add_theme_constant_override("separation", 14 if i != 2 else 3)
+		page.add_theme_constant_override("separation", 14 if i != 3 else 3)
 		root.add_child(page)
 		_pages.append(page)
 	_build_sound(_pages[0])
 	_build_video(_pages[1])
-	_build_controls(_pages[2])
-	_build_game(_pages[3])
+	_build_motion(_pages[2])
+	_build_controls(_pages[3])
+	_build_game(_pages[4])
 	root.add_child(Style.button("C'est bon", _close, true))
+	_preview = Preview.new()
+	add_child(_preview)
 	_show_page(0)
 
 
@@ -61,6 +67,8 @@ func _show_page(index: int) -> void:
 			Style.tint_button(_tabs[i], Style.ACCENT)
 		else:
 			Style.untint_button(_tabs[i])
+	# En pleine manche, le vrai jeu est déjà visible à côté.
+	_preview.visible = index == 2 and Net.phase != Net.Phase.PLAYING
 
 
 # --- Pages -------------------------------------------------------------------
@@ -73,14 +81,32 @@ func _build_sound(page: Control) -> void:
 
 
 func _build_video(page: Control) -> void:
-	_choice(page, "Affichage", "window", ["Fenêtre", "Plein écran", "Plein écran exclusif"])
+	_choice(page, "Affichage", "window", ["Fenêtre", "Plein écran fenêtré", "Plein écran exclusif"])
 	_choice(page, "Taille de la fenêtre", "size", Settings.SIZES.map(func(s: Vector2i) -> String: return "%d x %d" % [s.x, s.y]))
 	_choice(page, "Qualité", "quality", ["Basse", "Moyenne", "Haute"])
 	_choice(page, "Images par seconde", "fps", Settings.FPS.map(func(f: int) -> String: return "Illimité" if f == 0 else "%d" % f), Settings.FPS)
 	_toggle(page, "Synchronisation verticale", "vsync")
-	_slider(page, "Tremblements de l'écran", "shake", 0.0, 1.5)
 	_toggle(page, "Flashs lumineux", "flashes")
 	_toggle(page, "Afficher les images par seconde et la latence", "show_fps")
+
+
+## Tout se voit en direct : aperçu à droite, ou manche en cours.
+func _build_motion(page: Control) -> void:
+	var row := HBoxContainer.new()
+	page.add_child(row)
+	for preset: String in Boil.PRESETS:
+		var b := Style.button(preset, func() -> void:
+			for key: String in Boil.PRESETS[preset]:
+				Settings.set_value(key, Boil.PRESETS[preset][key]))
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(b)
+	_slider(page, "Trait du décor", "boil_bg", 0.0, 1.0)
+	_slider(page, "Trait du terrain", "boil_ground", 0.0, 1.0)
+	_slider(page, "Trait des slimes et des effets", "boil_actors", 0.0, 1.0)
+	_choice(page, "Rythme du trait", "boil_rate", ["Lent", "Moyen", "Rapide"])
+	_slider(page, "Vagues", "water_motion", 0.0, 1.0)
+	_slider(page, "Nuages, neige, feuilles, moulin", "decor_motion", 0.0, 1.0)
+	_slider(page, "Secousses de l'écran", "shake", 0.0, 1.5)
 
 
 func _build_controls(page: Control) -> void:
@@ -155,6 +181,10 @@ func _slider(page: Control, text: String, key: String, low: float, high: float) 
 	s.value_changed.connect(func(v: float) -> void:
 		number.text = "%d %%" % roundi(v * 100)
 		Settings.set_value(key, v))
+	Settings.changed.connect(func(k: String) -> void:
+		if k == key:
+			s.set_value_no_signal(Settings.get_value(key))
+			number.text = "%d %%" % roundi(s.value * 100))
 
 
 func _toggle(page: Control, text: String, key: String) -> void:

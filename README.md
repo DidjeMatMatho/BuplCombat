@@ -45,7 +45,8 @@ Tout le monde doit avoir la même version : augmenter `VERSION` dans `net/net.gd
 | Menu | Échap | Start |
 
 Tout est modifiable dans Options > Commandes, sauf les sticks et la touche du menu.
-F11 : plein écran. M : couper le son pendant une manche.
+Options > Mouvement règle le tremblement du dessin, partie par partie, ou l'arrête.
+Le jeu démarre en plein écran fenêtré. F11 : passer en fenêtre et revenir. M : couper le son pendant une manche.
 
 ## Code
 

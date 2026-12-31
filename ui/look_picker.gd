@@ -15,14 +15,19 @@ var _clock := 0.0
 
 
 func _init() -> void:
+	add_theme_constant_override("separation", 8)
 	_preview = Control.new()
-	_preview.custom_minimum_size = Vector2(110, 92)
+	_preview.custom_minimum_size = Vector2(96, 92)
 	_preview.draw.connect(_draw_preview)
 	add_child(_preview)
 	for part: Array in [["Chapeau", 1, 0], ["Couleur", 0, 1]]:
 		add_child(_centered(Style.button("‹", _step.bind(-part[1], -part[2]))))
 		var l := Style.label(part[0], 28)
-		l.custom_minimum_size.x = 150 if part[1] else 90
+		# La place du nom le plus long, pour que les flèches ne bougent pas.
+		var widest := 0.0
+		for text: String in (Hats.LIST if part[1] else [part[0]]):
+			widest = maxf(widest, Style.REGULAR.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, 28).x)
+		l.custom_minimum_size.x = ceilf(widest) + 4.0
 		l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		add_child(_centered(l))
 		if part[1]:
@@ -60,7 +65,7 @@ func _process(delta: float) -> void:
 
 
 func _draw_preview() -> void:
-	draw_slime(_preview, Vector2(55, 64), 25.0, Net.COLORS[_color], _hat, _clock)
+	draw_slime(_preview, Vector2(48, 64), 25.0, Net.COLORS[_color], _hat, _clock)
 
 
 ## Slime des menus : même recette que dans game/view.gd, posé au sol.

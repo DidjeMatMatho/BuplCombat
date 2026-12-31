@@ -3,6 +3,7 @@ extends Node2D
 
 const Abilities = preload("res://game/abilities.gd")
 const Background = preload("res://game/background.gd")
+const Boil = preload("res://game/boil.gd")
 const Fx = preload("res://game/fx.gd")
 const Hats = preload("res://ui/hats.gd")
 const Hud = preload("res://game/hud.gd")
@@ -34,6 +35,7 @@ var _clock := 0.0
 var _zoom := 0.0                ## Gros plan sur la dernière mort.
 var _focus := SIZE / 2
 var _flash := 0.0
+var _boil := Boil.new()
 var _bg: Background
 var _fx: Fx
 var _water: Water
@@ -48,7 +50,10 @@ func _ready() -> void:
 	_bg = Background.new()
 	_bg.show_behind_parent = true
 	add_child(_bg)
+	_bg.set_boil(_boil.backdrop)
+	material = _boil.actors
 	_fx = Fx.new()
+	_fx.material = _boil.actors
 	add_child(_fx)
 	_water = Water.new()
 	add_child(_water)
@@ -105,6 +110,7 @@ func _on_snapshot(bytes: PackedByteArray) -> void:
 
 func _process(delta: float) -> void:
 	_clock += delta
+	_boil.tick(delta)
 	if not _state.is_empty():
 		_smooth(delta)
 		_animate(delta)
@@ -123,7 +129,7 @@ func _process(delta: float) -> void:
 	_bg.offset = my_position() - SIZE / 2
 	_fx.time_scale = 0.35 if _zoom > 0.5 else 1.0
 	_update_post(delta)
-	_water.update(_state.get("water", Sim.WATER_START), _bg.palette())
+	_water.update(_state.get("water", Sim.WATER_START), _bg.palette(), delta)
 	queue_redraw()
 
 
@@ -150,6 +156,7 @@ func _place_platforms(delta: float) -> void:
 		seen[id] = true
 		if not _grounds.has(id):
 			_grounds[id] = PlatformView.new()
+			_grounds[id].material = _boil.ground
 			_grounds[id].setup(id, pl, _bg.palette())
 			add_child(_grounds[id])
 		_grounds[id].update(pl, _shown["l%d" % id], delta)

@@ -214,7 +214,10 @@ func _draw_abilities(state: Dictionary) -> void:
 			_big(str(ceili(seconds)), Vector2(0, 20), 56, Ink.PAPER)
 		_text(Settings.bind_name("ability_%d" % i, view.using_pad), Vector2(0, 76), 26, Ink.PAPER)
 		if state["time"] < Sim.START_DELAY + 2.0:
-			_text(Abilities.LIST[ability]["name"], Vector2(0, -64), 28, Ink.PAPER)
+			# Les noms longs rétrécissent pour ne pas toucher le voisin.
+			var title: String = Abilities.LIST[ability]["name"]
+			var wide := _font.get_string_size(title, HORIZONTAL_ALIGNMENT_LEFT, -1, 28).x
+			_text(title, Vector2(0, -64), int(28.0 * minf(1.0, 108.0 / wide)), Ink.PAPER)
 	_paint.draw_set_transform(Vector2.ZERO)
 
 

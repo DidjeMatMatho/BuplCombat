@@ -1,6 +1,6 @@
 extends RefCounted
 ## Le trait commun à tout le jeu : aplats, contour d'encre plus épais en bas à droite,
-## formes jamais tout à fait rondes. Le léger tremblement est ajouté par game/post.gd.
+## formes jamais tout à fait rondes. Le léger tremblement est ajouté par game/boil.gd.
 
 const INK := Color("2a2326")
 const PAPER := Color("f7f1e1")

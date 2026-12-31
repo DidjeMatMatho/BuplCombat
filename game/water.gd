@@ -8,14 +8,14 @@ const MARGIN := 40.0            ## Place laissée aux vagues au-dessus du niveau
 const CODE := "
 shader_type canvas_item;
 uniform vec4 base : source_color;
+uniform float beat = 0.0;
 float wave(float x, float t) {
 	// Vagues pointues, comme découpées aux ciseaux.
 	float a = abs(fract(x / 118.0 + t * 0.10) - 0.5) * 2.0;
 	return a * a * 15.0 + sin(x * 0.006 + t * 0.6) * 5.0;
 }
 void fragment() {
-	// L'animation avance par à-coups, huit poses par seconde.
-	float t = floor(TIME * 8.0) / 8.0;
+	float t = beat;
 	vec2 p = UV * vec2(2320.0, 1400.0) - vec2(200.0, 40.0);
 	float d = p.y - wave(p.x, t);
 	float ink = step(0.0, d) * step(d, 6.0);
@@ -34,6 +34,10 @@ void fragment() {
 "
 
 
+var _phase := 0.0
+var _wait := 0.0
+
+
 func _init() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	size = SPAN
@@ -44,7 +48,13 @@ func _init() -> void:
 	material = mat
 
 
-func update(level: float, palette: Dictionary) -> void:
+func update(level: float, palette: Dictionary, delta: float) -> void:
 	position = Vector2(LEFT, level - MARGIN)
 	var mat := material as ShaderMaterial
 	mat.set_shader_parameter("base", palette["water"])
+	# L'animation avance par à-coups, huit poses par seconde.
+	_phase += delta * float(Settings.get_value("water_motion"))
+	_wait -= delta
+	if _wait <= 0.0:
+		_wait = 0.125
+		mat.set_shader_parameter("beat", _phase)

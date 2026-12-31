@@ -63,6 +63,10 @@ static func _capsule(h: float, r: float) -> PackedVector2Array:
 		for i in 15:
 			var a := -PI / 2 + PI * i / 14.0 + (0.0 if side > 0 else PI)
 			pts.append(Vector2(h * side, 0) + Vector2.from_angle(a) * r)
+		# Des points le long des côtés droits, pour que le trait y soit irrégulier aussi.
+		var cuts := int(h * 2.0 / 18.0)
+		for i in range(1, cuts):
+			pts.append(Vector2(h - h * 2.0 * i / cuts, r) * side)
 	return pts
 
 

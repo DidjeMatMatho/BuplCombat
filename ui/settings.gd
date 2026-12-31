@@ -4,14 +4,17 @@ extends Node
 signal changed(key: String)
 signal binds_changed
 
+## Augmenter quand un réglage par défaut doit remplacer celui déjà enregistré.
+const FORMAT := 2
 const FILE := "user://settings.cfg"
 const FONT := "res://ui/fonts/LondrinaSolid-Regular.ttf"
 
 const DEFAULTS := {
 	"name": "Joueur", "hat": 0, "color": -1, "abilities": [1, 2, 3],
 	"master": 0.8, "music": 0.5, "sfx": 0.9, "mute_unfocused": true,
-	"window": 0, "size": 0, "vsync": true, "fps": 0, "quality": 2,
-	"shake": 1.0, "flashes": true, "show_fps": false,
+	"window": 1, "size": 0, "vsync": true, "fps": 0, "quality": 2,
+	"shake": 1.0, "boil_bg": 0.0, "boil_ground": 0.15, "boil_actors": 0.25, "boil_rate": 0, "water_motion": 0.5, "decor_motion": 0.6,
+	"flashes": true, "show_fps": false,
 	"vibration": true, "deadzone": 0.3, "aim_line": true,
 	"names": true, "kill_feed": true, "hud_scale": 1.0,
 }
@@ -77,12 +80,11 @@ func _ready() -> void:
 	apply_binds()
 	for key: String in ["master", "music", "sfx", "vsync", "fps"]:
 		_apply(key)
-	# Taille et mode de fenêtre : seulement si l'utilisateur les a changés, pour
-	# respecter --resolution et les tests sans affichage.
-	if values["window"] != 0:
+	# Le jeu démarre déjà en plein écran fenêtré (project.godot). On ne corrige que
+	# si le joueur a choisi autre chose.
+	var windowed := DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_WINDOWED
+	if values["window"] == 2 or (values["window"] == 0 and (not windowed or values["size"] != 0)):
 		_apply("window")
-	elif values["size"] != 0:
-		_apply("size")
 
 
 func get_value(key: String) -> Variant:
@@ -241,9 +243,13 @@ func _load() -> void:
 		var v: Variant = cfg.get_value("settings", key, values[key])
 		if typeof(v) == typeof(DEFAULTS[key]):
 			values[key] = v
+	# Avant le format 2, le mode fenêtre était le défaut et non un choix.
+	if int(cfg.get_value("meta", "format", 1)) < 2:
+		values["window"] = DEFAULTS["window"]
 	values["size"] = clampi(values["size"], 0, SIZES.size() - 1)
 	values["window"] = clampi(values["window"], 0, 2)
 	values["quality"] = clampi(values["quality"], 0, 2)
+	values["boil_rate"] = clampi(values["boil_rate"], 0, 2)
 	for action: String in ACTIONS:
 		keys[action] = str(cfg.get_value("keys", action, keys[action]))
 		pads[action] = str(cfg.get_value("pads", action, pads[action]))
@@ -253,6 +259,7 @@ func save() -> void:
 	if not persistent:
 		return
 	var cfg := ConfigFile.new()
+	cfg.set_value("meta", "format", FORMAT)
 	for key: String in values:
 		cfg.set_value("settings", key, values[key])
 	for action: String in ACTIONS:

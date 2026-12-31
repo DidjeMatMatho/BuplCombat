@@ -14,6 +14,7 @@ var _slot := 0                  ## Prochain emplacement remplacé.
 var _cards := {}                ## Pouvoir -> bouton.
 var _slots: Array[Button] = []
 var _name: Label
+var _meta: Label                ## Recharge et contrainte, à côté du nom.
 var _desc: Label
 
 
@@ -34,11 +35,19 @@ func _init() -> void:
 	words.add_theme_constant_override("separation", 0)
 	words.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	top.add_child(words)
+	var heading := HBoxContainer.new()
+	heading.add_theme_constant_override("separation", 18)
+	words.add_child(heading)
 	_name = Style.title("", 46)
-	words.add_child(_name)
-	_desc = Style.label("", 31)
+	heading.add_child(_name)
+	_meta = Style.label("", 28, Style.SOFT)
+	_meta.size_flags_vertical = Control.SIZE_SHRINK_END
+	heading.add_child(_meta)
+	_desc = Style.label("", 30)
 	_desc.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_desc.custom_minimum_size = Vector2(300, 66)
+	# Toujours la place de deux lignes, pour que rien ne bouge au survol.
+	_desc.max_lines_visible = 2
+	_desc.custom_minimum_size = Vector2(300, Style.REGULAR.get_height(30) * 2.0 + 8.0)
 	words.add_child(_desc)
 	var dice := Style.button("Au pif", shuffle)
 	dice.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
@@ -61,7 +70,8 @@ func _init() -> void:
 
 func _card(ability: int) -> Button:
 	var card := Button.new()
-	card.custom_minimum_size = Vector2(104, 142)
+	var wide := Style.REGULAR.get_string_size(Abilities.LIST[ability]["name"], HORIZONTAL_ALIGNMENT_LEFT, -1, 25).x
+	card.custom_minimum_size = Vector2(maxf(104, wide + 14.0), 142)
 	card.pressed.connect(_pick.bind(ability))
 	card.mouse_entered.connect(_describe.bind(ability))
 	card.focus_entered.connect(_describe.bind(ability))
@@ -117,12 +127,13 @@ func _redraw() -> void:
 func _describe(ability: int) -> void:
 	var a: Dictionary = Abilities.LIST[ability]
 	_name.text = a["name"]
-	var extra := ""
-	if Abilities.needs_ground(ability):
-		extra += " Au sol seulement."
+	var meta := PackedStringArray()
 	if a["cd"] > 0.0:
-		extra += " Recharge en %s s." % str(a["cd"]).trim_suffix(".0").replace(".", ",")
-	_desc.text = "%s : %s%s" % [a["how"], (a["desc"] as String).left(1).to_lower() + (a["desc"] as String).substr(1), extra]
+		meta.append("recharge %s\u00a0s" % str(a["cd"]).trim_suffix(".0").replace(".", ","))
+	if Abilities.needs_ground(ability):
+		meta.append("au sol seulement")
+	_meta.text = ", ".join(meta)
+	_desc.text = "%s : %s%s" % [a["how"], (a["desc"] as String).left(1).to_lower(), (a["desc"] as String).substr(1)]
 
 
 func _draw_slot(b: Button, i: int) -> void:
