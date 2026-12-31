@@ -11,6 +11,7 @@ var _t := 0.0
 var _snapshots := 0
 var _events := 0
 var _moved := 0.0
+var _leaks := 0
 var _last_pos := Vector2.INF
 var _joining := false
 var _phases: Array[int] = []
@@ -66,6 +67,8 @@ func _physics_process(delta: float) -> bool:
 func _on_snapshot(bytes: PackedByteArray) -> void:
 	_snapshots += 1
 	for p: Dictionary in Snapshot.decode(bytes)["players"]:
+		if p["id"] != _net.my_id() and not p["abilities"].is_empty():
+			_leaks += 1
 		if p["id"] == _net.my_id() and p["flags"] & Snapshot.ALIVE:
 			if _last_pos != Vector2.INF:
 				_moved += _last_pos.distance_to(p["pos"])
@@ -75,7 +78,8 @@ func _on_snapshot(bytes: PackedByteArray) -> void:
 func _on_phase() -> void:
 	_phases.append(_net.phase)
 	if _net.phase == _net.Phase.INTERMISSION:
-		var ok: bool = _snapshots > 120 and _moved > 50.0 and _net.players.size() == int(_args["--clients"]) + 1
+		var known: bool = _args["--role"] != "host" and _net.players.values().any(func(p: Dictionary) -> bool: return p.has("abilities"))
+		var ok: bool = _leaks == 0 and not known and _snapshots > 120 and _moved > 50.0 and _net.players.size() == int(_args["--clients"]) + 1
 		# L'hôte reste un instant pour que tous reçoivent la fin de manche.
 		if _args["--role"] == "host":
 			await create_timer(1.5).timeout

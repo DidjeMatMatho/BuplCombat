@@ -17,7 +17,7 @@ const Sim = preload("res://game/sim.gd")
 const Snapshot = preload("res://game/snapshot.gd")
 
 const PORT := 42420
-const VERSION := 3              ## À augmenter dès que le protocole ou les règles changent.
+const VERSION := 4              ## À augmenter dès que le protocole ou les règles changent.
 const MAX_PLAYERS := 12
 const INTERMISSION := 10.0
 const END_DELAY := 2.2          ## Laisse voir la dernière mort (et les égalités).
@@ -216,8 +216,23 @@ func _store_abilities(id: int, ids: Array) -> void:
 		_broadcast_players()
 
 
+## Joueurs distants inscrits. Une connexion qui ne s'est pas présentée ne reçoit rien.
+func _remotes() -> Array[int]:
+	var out: Array[int] = []
+	for id in multiplayer.get_peers():
+		if players.has(id):
+			out.append(id)
+	return out
+
+
 func _broadcast_players() -> void:
-	_sync_players.rpc(players, team_count, friendly_fire)
+	# Les pouvoirs choisis par les autres restent chez l'hôte.
+	var shared := {}
+	for id: int in players:
+		shared[id] = players[id].duplicate()
+		shared[id].erase("abilities")
+	for id in _remotes():
+		_sync_players.rpc_id(id, shared, team_count, friendly_fire)
 	players_changed.emit()
 
 
@@ -307,12 +322,17 @@ func _tick_round(delta: float) -> void:
 		if p and p.alive:
 			_inputs[id] = _bots[id].think(_sim, p)
 	_sim.step(_inputs)
-	var bytes := Snapshot.encode(_sim)
-	_sync_snapshot.rpc(bytes)
-	snapshot_received.emit(bytes)
+	# Un envoi par joueur : chacun ne reçoit que ce que son écran doit montrer.
+	var common := Snapshot.prepare(_sim)
+	for id in _remotes():
+		_sync_snapshot.rpc_id(id, Snapshot.encode(_sim, id, common))
+		var heard := Snapshot.events_for(_sim, id, common)
+		if not heard.is_empty():
+			_sync_events.rpc_id(id, heard)
+	# L'hôte affiche la même chose qu'un joueur ordinaire.
+	snapshot_received.emit(Snapshot.encode(_sim, 1, common))
 	if not _sim.events.is_empty():
-		_sync_events.rpc(_sim.events)
-		events_received.emit(_sim.events)
+		events_received.emit(Snapshot.events_for(_sim, 1, common))
 		_sim.events = []
 
 
@@ -345,7 +365,8 @@ func _end_round() -> void:
 
 
 func _set_phase(new_phase: Phase, info: Dictionary) -> void:
-	_sync_phase.rpc(new_phase, info)
+	for id in _remotes():
+		_sync_phase.rpc_id(id, new_phase, info)
 	phase = new_phase
 	phase_info = info
 	phase_changed.emit()
@@ -370,8 +391,9 @@ func send_input(move: Vector2, aim: float, reach: float, buttons: int) -> void:
 
 @rpc("any_peer", "call_remote", "unreliable_ordered", 1)
 func _receive_input(move: Vector2, aim: float, reach: float, buttons: int) -> void:
-	if multiplayer.is_server() and move.is_finite() and is_finite(aim) and is_finite(reach):
-		_inputs[multiplayer.get_remote_sender_id()] = {"move": move, "aim": aim, "reach": clampf(reach, 0.0, 4000.0), "buttons": buttons}
+	var id := multiplayer.get_remote_sender_id()
+	if multiplayer.is_server() and players.has(id) and move.is_finite() and is_finite(aim) and is_finite(reach):
+		_inputs[id] = {"move": move, "aim": aim, "reach": clampf(reach, 0.0, 4000.0), "buttons": buttons}
 
 
 @rpc("authority", "call_remote", "unreliable_ordered", 2)

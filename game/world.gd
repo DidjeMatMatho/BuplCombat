@@ -669,7 +669,7 @@ func _move_ground(p: Player, speed: float, jump := true) -> void:
 		p.vel += p.normal * JUMP_SPEED + tangent * signf(speed) * maxf(absf(speed), WALK_SPEED) * 0.8
 		p.plat = null
 		pl.push(p.pos, -p.normal * 60.0 * p.scale)
-		_event("jump", p.pos, 0)
+		_event("jump", p.pos, 0, p)
 
 
 ## En marchant contre une autre plateforme, on passe dessus sans changer de sens.
@@ -726,7 +726,7 @@ func _land_if_touching(p: Player, force := false) -> bool:
 		if not force and gap > -6.0 and (p.vel - pl.vel).dot(n) > 0.0:
 			continue
 		if p.vel.length() > 500.0:
-			_event("land", p.pos - n * p.radius(), 0)
+			_event("land", p.pos - n * p.radius(), 0, p)
 		pl.push(p.pos, p.vel * 0.06 * minf(p.scale, 10.0))
 		p.plat = pl
 		p.normal = n
@@ -815,8 +815,9 @@ func nearest_enemy(pos: Vector2, owner: int) -> Player:
 	return best
 
 
-func _event(name: String, pos: Vector2, value: Variant) -> void:
-	events.append([name, pos, value])
+## who : celui qui fait ce bruit. Sert à ne pas le trahir quand il est caché (voir snapshot.gd).
+func _event(name: String, pos: Vector2, value: Variant, who: Player = null) -> void:
+	events.append([name, pos, value, who])
 
 
 func _new_id() -> int:

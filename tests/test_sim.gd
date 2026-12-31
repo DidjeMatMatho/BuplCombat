@@ -59,6 +59,7 @@ func _init() -> void:
 		_test_leaving_the_map()
 		_test_teams()
 		_test_same_power_twice()
+		_test_nothing_leaks()
 	if part in ["", "bots"]:
 		_test_bot_matches()
 	print("ECHECS : %d" % _failures if _failures else "TOUS LES TESTS PASSENT")
@@ -172,7 +173,7 @@ func _test_snapshot_round_trip() -> void:
 	_use(sim, 1)
 	_run(sim, 30, {2: {"move": Vector2.ZERO, "aim": -1.5, "buttons": FIRE}})
 	sim._split_player(sim.players[0])
-	var d := Snapshot.decode(Snapshot.encode(sim))
+	var d := Snapshot.decode(Snapshot.encode(sim, Snapshot.EVERYTHING))
 	var same: bool = d["players"].size() == 3 and d["entities"].size() == 2 and d["platforms"].size() == 6
 	if same:
 		same = (d["players"][1]["pos"] as Vector2).distance_to(sim.players[1].pos) < 0.2
@@ -403,7 +404,7 @@ func _test_black_holes() -> void:
 	_check(_count(sim, Sim.Kind.HOLE) == 1 and sim.entities[0].mass >= 30.0, "les trous noirs fusionnent")
 	sim = _duel(Abilities.BLACK_HOLE)
 	_use(sim, 1, -PI / 2)
-	_check(is_inf(sim.players[0].cooldowns[0]) and Snapshot.decode(Snapshot.encode(sim))["players"][0]["cooldowns"][0] == Snapshot.SPENT, "un seul trou noir par manche")
+	_check(is_inf(sim.players[0].cooldowns[0]) and Snapshot.decode(Snapshot.encode(sim, Snapshot.EVERYTHING))["players"][0]["cooldowns"][0] == Snapshot.SPENT, "un seul trou noir par manche")
 	sim = _field([[Vector2(900, 500), 100, 30], [Vector2(300, 900), 100, 30]])
 	for p in sim.players:
 		p.alive = false
@@ -660,7 +661,7 @@ func _test_growth_is_uncapped() -> void:
 		sim._fire_ray(sim.players[0], Abilities.GROWTH, sim.players[0].pos.direction_to(target.pos))
 	_check(target.target_scale > 15.0, "agrandir n'a plus de plafond (x%.0f)" % target.target_scale)
 	_run(sim, 90)
-	var d := Snapshot.decode(Snapshot.encode(sim))
+	var d := Snapshot.decode(Snapshot.encode(sim, Snapshot.EVERYTHING))
 	_check(absf(d["players"][1]["scale"] - target.scale) < 0.05, "les grandes tailles passent sur le réseau")
 
 
@@ -732,6 +733,111 @@ func _test_same_power_twice() -> void:
 # --- Bots --------------------------------------------------------------------
 
 ## Manches complètes à 12 bots : elles doivent se terminer et rester légères.
+# --- Ce que chaque joueur reçoit ---------------------------------------------
+
+## Vrai si l'envoi destiné à viewer reste identique, à l'octet près, quand on change tout
+## ce qu'il ne doit pas savoir du joueur p.
+func _blind_to(sim: Sim, viewer: int, p: Sim.Player, moves: bool) -> bool:
+	var before := Snapshot.encode(sim, viewer)
+	var kept := [p.pos, p.aim, p.normal, p.abilities.duplicate(), p.cooldowns.duplicate(), p.act_slot]
+	p.abilities[0] = Abilities.DRILL
+	p.abilities[2] = Abilities.TELEPORT
+	p.cooldowns[0] = 1.3
+	p.cooldowns[1] = INF
+	p.act_slot = 2
+	if moves:
+		p.pos += Vector2(7, -5)
+		p.aim += 1.0
+		p.normal = p.normal.rotated(0.4)
+	var after := Snapshot.encode(sim, viewer)
+	p.pos = kept[0]
+	p.aim = kept[1]
+	p.normal = kept[2]
+	p.abilities.assign(kept[3])
+	p.cooldowns.assign(kept[4])
+	p.act_slot = kept[5]
+	return before == after
+
+
+func _hears(sim: Sim, viewer: int, what: String) -> bool:
+	return Snapshot.events_for(sim, viewer, Snapshot.prepare(sim)).any(func(e: Array) -> bool: return e[0] == what)
+
+
+func _test_nothing_leaks() -> void:
+	var sim := _duel(Abilities.DASH, Abilities.BOW)
+	var foe := sim.players[1]
+	_check(_blind_to(sim, 1, foe, false) and not _blind_to(sim, 1, foe, true), "adversaire visible : on reçoit sa position, pas ses pouvoirs")
+	_check(not _blind_to(sim, 2, foe, false), "chacun reçoit ses propres pouvoirs et recharges")
+
+	foe.invisible_t = 3.0
+	_check(_blind_to(sim, 1, foe, true) and not _blind_to(sim, 2, foe, true), "adversaire invisible : sa position n'est pas envoyée")
+	sim.events.clear()
+	foe.buttons = 0
+	sim.step({2: {"move": Vector2.ZERO, "aim": 0.0, "buttons": Sim.BTN_JUMP}})
+	_check(_hears(sim, 2, "jump") and not _hears(sim, 1, "jump"), "le saut d'un invisible ne s'entend que chez lui")
+	foe.act = Abilities.BEAM
+	foe.phase = 1
+	foe.point = Vector2(300, 300)
+	var d := Snapshot.decode(Snapshot.encode(sim, 1))
+	_check(_blind_to(sim, 1, foe, true) and d["players"][1]["point"] == Vector2(300, 300), "rayon d'un invisible : on voit où il frappe, pas d'où il part")
+	foe.act = Abilities.DRILL
+	_check(not _blind_to(sim, 1, foe, true), "un invisible qui creuse se voit à sa poussière")
+
+	foe.act = -1
+	foe.phase = 0
+	foe.invisible_t = 0.0
+	foe.gone_t = 1.0
+	_check(_blind_to(sim, 1, foe, true), "adversaire éclipsé : sa position n'est pas envoyée")
+	foe.gone_t = 0.0
+	foe.alive = false
+	_check(_blind_to(sim, 1, foe, true), "adversaire mort : sa position n'est pas envoyée")
+
+	sim = _duel(1)
+	foe = sim.players[1]
+	foe.pos = Vector2(1000, 300)
+	foe.plat = null
+	sim._add_entity(Sim.Kind.CLOUD, 1, Vector2(1000, 300), 80.0).age = 1.0
+	_check(_blind_to(sim, 1, foe, true), "adversaire dans la fumée : sa position n'est pas envoyée")
+	var bomb := sim._add_entity(Sim.Kind.GRENADE, 2, Vector2(1000, 300), 9.0)
+	_check(Snapshot.decode(Snapshot.encode(sim, 1))["entities"].size() == 1, "ni la grenade qu'il tient")
+	bomb.dead = true
+	foe.pos.x += 70.0
+	_check(not _blind_to(sim, 1, foe, true), "il redevient visible dès qu'il dépasse")
+
+	# Une vraie partie de bots : chaque envoi doit se relire, sans rien sur les joueurs cachés.
+	var roster := []
+	for i in 8:
+		roster.append({"id": i + 1, "abilities": [Abilities.INVISIBLE, Abilities.SMOKE, Abilities.DUPLICATOR]})
+	sim = Sim.new()
+	sim.setup(1, roster)
+	var bots := []
+	for i in 8:
+		bots.append(Bot.new())
+	var hidden := 0
+	var clean := true
+	for t in 900:
+		var inputs := {}
+		for i in 8:
+			inputs[i + 1] = bots[i].think(sim, sim.players[i])
+		sim.step(inputs)
+		sim.events.clear()
+		if t % 6:
+			continue
+		var common := Snapshot.prepare(sim)
+		for viewer in [1, 5]:
+			d = Snapshot.decode(Snapshot.encode(sim, viewer, common))
+			clean = clean and d["entities"].size() <= sim.entities.size() and d["platforms"].size() == sim.platforms.size()
+			for p: Dictionary in d["players"]:
+				var real := sim.players.filter(func(o: Sim.Player) -> bool: return o.id == p["id"])
+				clean = clean and real.size() == 1 and (p["abilities"].is_empty() or p["id"] == viewer)
+				if Snapshot.hides(real[0], viewer, common):
+					hidden += 1
+					clean = clean and p["pos"] == Vector2.ZERO and p["aim"] == 0.0
+				else:
+					clean = clean and (p["pos"] as Vector2).distance_to(real[0].pos) < 0.2
+	_check(clean and hidden > 50, "partie de bots : aucun envoi ne trahit un joueur caché (%d cas)" % hidden)
+
+
 func _test_bot_matches() -> void:
 	var worst_bytes := 0
 	var ticks := 0
@@ -758,7 +864,7 @@ func _test_bot_matches() -> void:
 				if e[0] == "kill":
 					used[e[2][2]] = used.get(e[2][2], 0) + 1
 			sim.events.clear()
-			worst_bytes = maxi(worst_bytes, Snapshot.encode(sim).size())
+			worst_bytes = maxi(worst_bytes, Snapshot.encode(sim, Snapshot.EVERYTHING).size())
 			ticks += 1
 			steps += 1
 		longest = maxf(longest, steps / 60.0)

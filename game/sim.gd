@@ -60,7 +60,7 @@ func _step_player(p: Player, input: Dictionary) -> void:
 		if pressed >> 4 and not p.is_clone():
 			for i in 4:
 				if pressed & (16 << i):
-					_event("emote", p.pos, [p.id, i])
+					_event("emote", p.pos, [p.id, i], p)
 	p.aim = input.get("aim", p.aim)
 	p.reach = input.get("reach", p.reach)
 	p.life -= DT
@@ -188,7 +188,7 @@ func _begin(p: Player, ability: int) -> void:
 		Abilities.ROCK:
 			_start_act(p, ability)
 			p.plat = null
-			_event("rock", p.pos, p.id)
+			_event("rock", p.pos, p.id, p)
 		Abilities.METEOR:
 			_start_act(p, ability)
 			p.plat = null
@@ -210,7 +210,7 @@ func _begin(p: Player, ability: int) -> void:
 			_start_act(p, ability)
 			p.dir = dir
 			p.point = p.pos
-			_event("charge", p.pos, p.id)
+			_event("charge", p.pos, p.id, p)
 		Abilities.THROW:
 			_start_act(p, ability)
 			_grab(p)
@@ -219,7 +219,7 @@ func _begin(p: Player, ability: int) -> void:
 			p.held = _shoot(p, Kind.MISSILE, dir * 420.0, 11.0)
 		Abilities.TIME_STOP:
 			_start_act(p, ability)
-			_event("charge", p.pos, p.id)
+			_event("charge", p.pos, p.id, p)
 		Abilities.GUST:
 			_gust(p)
 		Abilities.BLACK_HOLE:
@@ -529,7 +529,7 @@ func _step_beam(p: Player, holding: bool) -> void:
 		return
 	if p.phase == 0:
 		p.phase = 1
-		_event("beam", p.pos, p.id)
+		_event("beam", p.pos, p.id, p)
 	var from := p.pos + p.dir * (p.radius() + 6.0)
 	var hit := _raycast(from, p.dir, null, false, true)
 	p.point = hit["points"][-1]
@@ -639,7 +639,7 @@ func _step_rope(p: Player, pressed: int) -> void:
 		elif not p.plat and pressed & BTN_JUMP:
 			lost = true
 			p.vel = p.vel * 1.15 + Vector2.UP * 380.0
-			_event("jump", p.pos, 0)
+			_event("jump", p.pos, 0, p)
 	if lost:
 		h.dead = true
 		p.hook = null

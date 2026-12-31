@@ -149,6 +149,8 @@ func _smooth(delta: float) -> void:
 	var keep := {}
 	for group: Array in [["p", "players"], ["l", "platforms"], ["e", "entities"]]:
 		for o: Dictionary in _state[group[1]]:
+			if group[0] == "p" and o["flags"] & Snapshot.HIDDEN:
+				continue  # L'hôte ne nous dit pas où il est.
 			var key: String = group[0] + str(o["id"])
 			var old: Vector2 = _shown.get(key, o["pos"])
 			# Au-delà, c'est une téléportation : pas de glissade.
@@ -198,6 +200,14 @@ func _animate(delta: float) -> void:
 	var charge := 0.0
 	for p: Dictionary in _state["players"]:
 		var a := _anim_of(p["id"])
+		if p["flags"] & Snapshot.HIDDEN:
+			a["trail"] = []
+			if p["act"] == Abilities.BEAM:
+				beams = 1.0
+				_fx.burst(p["point"], 2, Color("ff8fa3"), 420.0, 5.0, {"shape": 1, "life": 0.25})
+			elif p["act"] == Abilities.TIME_STOP:
+				charge = maxf(charge, p["charge"])
+			continue
 		var grounded: bool = p["flags"] & Snapshot.GROUNDED != 0
 		if grounded != a["ground"]:
 			# Rebond élastique à l'atterrissage, étirement au saut.
@@ -273,7 +283,7 @@ func _update_post(delta: float) -> void:
 		frozen = _state["freeze"] > 0.0
 		if night:
 			for p: Dictionary in _state["players"]:
-				if p["flags"] & Snapshot.ALIVE and (p["id"] == Net.my_id() or not p["flags"] & Snapshot.INVISIBLE):
+				if p["flags"] & Snapshot.ALIVE and not p["flags"] & Snapshot.HIDDEN and (p["id"] == Net.my_id() or not p["flags"] & Snapshot.INVISIBLE):
 					lights.append(_shown["p%d" % p["id"]] * scale + position)
 	_post.update(delta, frozen, night, lights, _flash)
 
@@ -435,7 +445,7 @@ func _draw() -> void:
 		if e["kind"] != Sim.Kind.CLOUD:
 			_draw_entity(e)
 	for p: Dictionary in _state["players"]:
-		if p["flags"] & Snapshot.ALIVE and not p["flags"] & Snapshot.GONE and p["owner"] != Net.my_id():
+		if p["flags"] & Snapshot.ALIVE and not p["flags"] & (Snapshot.GONE | Snapshot.HIDDEN) and p["owner"] != Net.my_id():
 			_draw_player(p)
 	# La fumée passe devant les joueurs : c'est tout son intérêt.
 	# L'encre de tous les nuages d'abord : ils se fondent en une seule masse.

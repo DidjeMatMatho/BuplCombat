@@ -58,7 +58,7 @@ Le jeu démarre en plein écran fenêtré. F11 : passer en fenêtre et revenir. 
 - `game/abilities.gd`, `game/maps.gd` : liste des pouvoirs et des arènes. `game/bot.gd` : les bots.
 - `game/view.gd` : affichage des joueurs et objets. À côté : `platform_view`, `background`, `water`, `fx`, `post`, `hud`.
 - `game/sfx.gd`, `game/music.gd` : sons et musiques, calculés au démarrage.
-- `game/snapshot.gd` : format envoyé aux clients.
+- `game/snapshot.gd` : ce que l'hôte envoie à chacun, limité à ce que son écran montre. Rien sur les joueurs invisibles, éclipsés ou dans la fumée, ni sur les pouvoirs des autres.
 - `ui/ink.gd` : le trait commun (contours, visages, bâtons de comptage). Les palettes sont dans `game/maps.gd`.
 - `ui/` : menus. `ui/settings.gd` : réglages enregistrés sur l'ordinateur.
 - `net/` : connexion et déroulement du match, calculé uniquement chez l'hôte.

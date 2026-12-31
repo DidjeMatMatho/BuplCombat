@@ -183,7 +183,7 @@ func _draw_outside(state: Dictionary) -> void:
 	for p: Dictionary in state["players"]:
 		var mine: bool = p["owner"] == Net.my_id()
 		var flags: int = p["flags"]
-		if not flags & Snapshot.ALIVE or flags & Snapshot.GONE or (flags & Snapshot.INVISIBLE and not mine):
+		if not flags & Snapshot.ALIVE or flags & (Snapshot.GONE | Snapshot.HIDDEN) or (flags & Snapshot.INVISIBLE and not mine):
 			continue
 		var pos: Vector2 = view.shown_position(p)
 		var r: float = Sim.PLAYER_RADIUS * p["scale"]
